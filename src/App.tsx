@@ -34,6 +34,7 @@ export default function App() {
   const [trayOpen, setTrayOpen] = useState(false);
   const [snowballSignal, setSnowballSignal] = useState(0);
   const [burstSignal, setBurstSignal] = useState(0);
+  const [clearDriftsSignal, setClearDriftsSignal] = useState(0);
   const [stats, setStats] = useState<SimulationStats>({
     fps: 60,
     activeParticles: 95,
@@ -185,6 +186,8 @@ export default function App() {
             onUpdate={updateSettings}
             snowballSignal={snowballSignal}
             burstSignal={burstSignal}
+            clearDriftsSignal={clearDriftsSignal}
+            onClearDrifts={() => setClearDriftsSignal((n) => n + 1)}
             onStatsUpdate={handleStatsUpdate}
             trayOpen={trayOpen}
             setTrayOpen={setTrayOpen}
@@ -219,6 +222,11 @@ export default function App() {
           settings={settings}
           onUpdate={updateSettings}
           onTriggerSnowball={() => setSnowballSignal((n) => n + 1)}
+          onClearDrifts={() => {
+            festiveAudio.unlock();
+            festiveAudio.playChime(3);
+            setClearDriftsSignal((n) => n + 1);
+          }}
           onResetDefaults={() => {
             festiveAudio.unlock();
             festiveAudio.playChime(0);

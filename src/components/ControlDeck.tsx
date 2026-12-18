@@ -26,6 +26,7 @@ interface ControlDeckProps {
   settings: AppSettings;
   onUpdate: (patch: Partial<AppSettings>) => void;
   onTriggerSnowball: () => void;
+  onClearDrifts: () => void;
   onResetDefaults: () => void;
 }
 
@@ -33,6 +34,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
   settings,
   onUpdate,
   onTriggerSnowball,
+  onClearDrifts,
   onResetDefaults,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -260,7 +262,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             </div>
 
             <label className="flex items-center justify-between pt-1 text-xs text-slate-300 cursor-pointer">
-              <span>Сугробы на окнах, иконках и панели (смахиваются мышкой)</span>
+              <span>Сугробы на окнах, иконках и панели (растут вплоть до всего экрана)</span>
               <input
                 type="checkbox"
                 checked={settings.snowCapsOnIcons}
@@ -268,6 +270,16 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
                 className="h-4 w-4 accent-amber-400 rounded cursor-pointer ml-2 shrink-0"
               />
             </label>
+
+            <button
+              type="button"
+              disabled={!settings.snowCapsOnIcons}
+              onClick={onClearDrifts}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-700/80 bg-[#0a1220] py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-sky-300" />
+              Сбросить сугробы
+            </button>
           </div>
         </div>
 

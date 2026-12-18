@@ -7,6 +7,7 @@ import {
   Monitor,
   Cpu,
   Power,
+  RotateCcw,
   Target,
   Wind,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ interface TrayFlyoutProps {
   onClose: () => void;
   settings: AppSettings;
   onUpdate: (patch: Partial<AppSettings>) => void;
+  onClearDrifts: () => void;
   onTriggerSnowball: () => void;
   onTriggerFestiveBurst: () => void;
 }
@@ -27,6 +29,7 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
   onClose,
   settings,
   onUpdate,
+  onClearDrifts,
   onTriggerSnowball,
   onTriggerFestiveBurst,
 }) => {
@@ -132,6 +135,16 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
             aria-label="Сила ветра"
             className="winter-slider w-full"
           />
+
+          <button
+            type="button"
+            disabled={!settings.snowCapsOnIcons}
+            onClick={onClearDrifts}
+            className="flex w-full items-center justify-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] py-1.5 text-[11px] font-medium text-slate-200 hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <RotateCcw className="h-3 w-3 text-sky-300" />
+            Сбросить сугробы
+          </button>
         </div>
 
         {/* Garlands */}

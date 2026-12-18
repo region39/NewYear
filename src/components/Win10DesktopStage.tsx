@@ -21,6 +21,8 @@ interface Win10DesktopStageProps {
   onUpdate: (patch: Partial<AppSettings>) => void;
   snowballSignal: number;
   burstSignal: number;
+  clearDriftsSignal: number;
+  onClearDrifts: () => void;
   onStatsUpdate: (stats: SimulationStats) => void;
   trayOpen: boolean;
   setTrayOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -91,9 +93,16 @@ interface CritterState {
 
 interface SnowmanState {
   side: 'left' | 'right';
+  x: number;
   windup: number;
   throwing: boolean;
   bobPhase: number;
+  shoveling: boolean;
+  shovelPhase: number;
+  shovelDir: number;
+  returningHome: boolean;
+  bubbleText: string;
+  bubbleTimer: number;
 }
 
 interface SnowSurface {
@@ -197,16 +206,16 @@ function createSeededDrift(
 ): Float32Array {
   const bins = new Float32Array(binCount);
   const wBias = Math.max(-1, Math.min(1, wind));
+  const starterCap = Math.min(18, maxHeight * 0.42);
   for (let i = 0; i < binCount; i++) {
     const t = binCount > 1 ? i / (binCount - 1) : 0.5;
-    // Smooth edge taper + uneven wind-sculpted wave
-    const edgeTaper = Math.sin(t * Math.PI);
+    const edgeTaper = Math.sin(t * Math.PI) * 0.7 + 0.3;
     const windSlope = 0.72 + wBias * (t - 0.5) * 0.65;
     const ripple =
       0.75 +
       0.22 * Math.sin(t * 7.5 + seedOffset) +
       0.13 * Math.cos(t * 14.0 + seedOffset * 1.7);
-    bins[i] = Math.max(0, Math.min(maxHeight, maxHeight * 0.42 * edgeTaper * windSlope * ripple));
+    bins[i] = Math.max(0, Math.min(maxHeight, starterCap * edgeTaper * windSlope * ripple));
   }
   return bins;
 }
@@ -216,6 +225,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
   onUpdate,
   snowballSignal,
   burstSignal,
+  clearDriftsSignal,
+  onClearDrifts,
   onStatsUpdate,
   trayOpen,
   setTrayOpen,
@@ -297,8 +308,32 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       curled: false,
     } as CritterState,
     snowmen: [
-      { side: 'left', windup: 0, throwing: false, bobPhase: 0 },
-      { side: 'right', windup: 0, throwing: false, bobPhase: 1.8 },
+      {
+        side: 'left',
+        x: 46,
+        windup: 0,
+        throwing: false,
+        bobPhase: 0,
+        shoveling: false,
+        shovelPhase: 0,
+        shovelDir: 1,
+        returningHome: false,
+        bubbleText: '',
+        bubbleTimer: 0,
+      },
+      {
+        side: 'right',
+        x: 914,
+        windup: 0,
+        throwing: false,
+        bobPhase: 1.8,
+        shoveling: false,
+        shovelPhase: 0.9,
+        shovelDir: -1,
+        returningHome: false,
+        bubbleText: '',
+        bubbleTimer: 0,
+      },
     ] as SnowmanState[],
     fable: {
       phase: 'IDLE',
@@ -415,6 +450,32 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     }
   }, [burstSignal]);
 
+  // Clear tall snowdrifts back to light starter dusting
+  useEffect(() => {
+    if (clearDriftsSignal === 0) return;
+    const s = simRef.current;
+    s.surfaces.forEach((surf) => {
+      for (let i = 0; i < surf.bins.length; i++) {
+        surf.bins[i] = 0;
+      }
+      if (surf.width > 60) {
+        const angle = -Math.PI * 0.5;
+        for (let k = 0; k < 10; k++) {
+          s.bursts.push({
+            x: surf.x + Math.random() * surf.width,
+            y: surf.y - 6,
+            vx: (Math.random() - 0.5) * 140,
+            vy: Math.sin(angle) * (60 + Math.random() * 90),
+            life: 0.7,
+            maxLife: 1.0,
+            r: 2 + Math.random() * 2,
+            color: '#ffffff',
+          });
+        }
+      }
+    });
+  }, [clearDriftsSignal]);
+
   const spawnSnowBurst = (
     x: number,
     y: number,
@@ -477,7 +538,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       return created;
     };
 
-    ensureSurface('taskbar', 0, taskbarTop, w, 15, 6, 0.7);
+    // Allow taskbar snowpack to grow all the way up to cover the entire desktop
+    ensureSurface('taskbar', 0, taskbarTop, w, taskbarTop + 12, 6, 0.7);
 
     if (st.showDesktopWindow) {
       ensureSurface(
@@ -485,7 +547,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         windowPosRef.current.x + 2,
         windowPosRef.current.y,
         316,
-        13,
+        125,
         5,
         2.1
       );
@@ -504,7 +566,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           r.left - stageRect.left + 8,
           r.top - stageRect.top + 3,
           r.width - 16,
-          10,
+          54,
           4,
           1.3 + idx * 0.9
         );
@@ -676,7 +738,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     });
 
     const launchSnowballFrom = (sm: SnowmanState, w: number, h: number) => {
-      const startX = sm.side === 'left' ? 58 : w - 58;
+      const startX = sm.x || (sm.side === 'left' ? 58 : w - 58);
       const startY = h - 98;
       const targetX = w * (0.18 + Math.random() * 0.64);
       const targetY = h * (0.16 + Math.random() * 0.54);
@@ -691,6 +753,15 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       festiveAudio.playSnowballThrow();
     };
 
+    const getDriftHeightAt = (surfaceId: string, x: number): number => {
+      const surf = simRef.current.surfaces.get(surfaceId);
+      if (!surf || surf.bins.length === 0) return 0;
+      const rel = x - surf.x;
+      if (rel < 0 || rel > surf.width) return 0;
+      const bin = Math.min(surf.bins.length - 1, Math.max(0, Math.floor(rel / surf.binSize)));
+      return surf.bins[bin] || 0;
+    };
+
     const depositSnowOntoSurface = (
       surf: SnowSurface,
       hitX: number,
@@ -703,29 +774,32 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         surf.bins.length - 1,
         Math.max(0, Math.floor(rel / surf.binSize))
       );
-      // Wind pushes snow unevenly across surface (windward/leeward drift profile)
       const normX = surf.bins.length > 1 ? bin / (surf.bins.length - 1) : 0.5;
-      const windBias = Math.max(0.25, 1.0 + wind * (normX - 0.5) * 1.35);
-      const edgeTaper = Math.sin(normX * Math.PI) * 0.85 + 0.15;
-      const cap = surf.maxHeight * Math.min(1.25, windBias) * edgeTaper;
+      const windBias = Math.max(0.55, 1.0 + wind * (normX - 0.5) * 0.85);
+      // Full-screen taskbar snowpack can rise all the way across left/right edges to cover the desktop
+      const isFullPack = surf.maxHeight > 160;
+      const edgeTaper = isFullPack ? 1.0 : 0.72 + Math.sin(normX * Math.PI) * 0.28;
+      const cap = surf.maxHeight * Math.min(1.06, windBias) * edgeTaper;
 
-      if (surf.bins[bin] < cap) {
-        surf.bins[bin] = Math.min(cap, surf.bins[bin] + amount);
-        // Gentle spread to neighboring bin
-        const neighbor = wind >= 0 ? Math.min(surf.bins.length - 1, bin + 1) : Math.max(0, bin - 1);
-        surf.bins[neighbor] = Math.min(cap, surf.bins[neighbor] + amount * 0.45);
+      const weights = [0.35, 0.72, 1.0, 0.72, 0.35];
+      const windShift = wind > 0.2 ? 1 : wind < -0.2 ? -1 : 0;
+      for (let k = -2; k <= 2; k++) {
+        const idx = Math.max(0, Math.min(surf.bins.length - 1, bin + k));
+        const wFactor = weights[k + 2] * (k === windShift ? 1.18 : 1.0);
+        if (surf.bins[idx] < cap) {
+          surf.bins[idx] = Math.min(cap, surf.bins[idx] + amount * wFactor);
+        }
       }
       return true;
     };
 
     const relaxSnowDrifts = (surf: SnowSurface, wind: number, dt: number) => {
       const bins = surf.bins;
-      const maxSlope = 1.45;
-      // Angle-of-repose smoothing + subtle wind creep
+      const maxSlope = surf.maxHeight > 160 ? 2.6 : 1.65;
       for (let i = 0; i < bins.length - 1; i++) {
         const diff = bins[i] - bins[i + 1];
         if (Math.abs(diff) > maxSlope) {
-          const transfer = (Math.abs(diff) - maxSlope) * 0.35;
+          const transfer = (Math.abs(diff) - maxSlope) * 0.42;
           if (diff > 0) {
             bins[i] -= transfer;
             bins[i + 1] += transfer;
@@ -735,15 +809,18 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           }
         }
       }
-      // Subtle wind erosion & drift creep
-      if (Math.abs(wind) > 0.2 && Math.random() < 0.35) {
-        const dir = wind > 0 ? 1 : -1;
-        const idx = Math.floor(Math.random() * (bins.length - 2)) + 1;
-        const next = idx + dir;
-        if (next >= 0 && next < bins.length && bins[idx] > 2.0) {
-          const creep = Math.min(bins[idx] * 0.08, Math.abs(wind) * dt * 2.2);
-          bins[idx] -= creep;
-          bins[next] = Math.min(surf.maxHeight * 1.15, bins[next] + creep);
+      // Natural wind drift creep
+      if (Math.abs(wind) > 0.15) {
+        const dir = wind >= 0 ? 1 : -1;
+        const samples = Math.min(8, Math.max(2, Math.floor(bins.length / 18)));
+        for (let sIdx = 0; sIdx < samples; sIdx++) {
+          const idx = Math.floor(Math.random() * (bins.length - 2)) + 1;
+          const next = idx + dir;
+          if (next >= 0 && next < bins.length && bins[idx] > 2.0) {
+            const creep = Math.min(bins[idx] * 0.08, Math.abs(wind) * dt * 4.5);
+            bins[idx] -= creep;
+            bins[next] = Math.min(surf.maxHeight, bins[next] + creep);
+          }
         }
       }
     };
@@ -756,13 +833,13 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       snowColor: string
     ) => {
       const speed = Math.hypot(vx, vy);
-      if (speed < 1.2) return;
-      const brushRadius = 24;
+      if (speed < 1.1) return;
+      const brushRadius = 40;
       let totalSwept = 0;
 
       simRef.current.surfaces.forEach((surf) => {
         if (cx < surf.x - brushRadius || cx > surf.x + surf.width + brushRadius) return;
-        if (cy < surf.y - surf.maxHeight - 16 || cy > surf.y + 18) return;
+        if (cy < surf.y - surf.maxHeight - 24 || cy > surf.y + 20) return;
 
         const startBin = Math.max(
           0,
@@ -775,21 +852,29 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
         for (let b = startBin; b <= endBin; b++) {
           const bx = surf.x + (b + 0.5) * surf.binSize;
-          const dist = Math.hypot(bx - cx, surf.y - surf.bins[b] * 0.5 - cy);
-          if (dist < brushRadius && surf.bins[b] > 0.25) {
-            const falloff = 1 - dist / brushRadius;
+          const dx = Math.abs(bx - cx);
+          const crestY = surf.y - surf.bins[b];
+          if (dx < brushRadius && cy >= crestY - brushRadius && surf.bins[b] > 0.25) {
+            const falloff = 1 - dx / brushRadius;
+            const carveFloor = Math.max(0, surf.y - (cy + 14));
+            const removePool =
+              surf.bins[b] > carveFloor
+                ? surf.bins[b] - carveFloor
+                : surf.bins[b] * 0.45;
             const carve = Math.min(
               surf.bins[b],
-              surf.bins[b] * (0.45 + Math.min(0.5, speed * 0.02)) * falloff
+              removePool * (0.48 + Math.min(0.45, speed * 0.022)) * falloff
             );
-            surf.bins[b] -= carve;
-            totalSwept += carve;
+            if (carve > 0.05) {
+              surf.bins[b] -= carve;
+              totalSwept += carve;
+            }
           }
         }
       });
 
       if (totalSwept > 0.6) {
-        const count = Math.min(14, Math.max(2, Math.round(totalSwept * 0.9)));
+        const count = Math.min(18, Math.max(3, Math.round(totalSwept * 0.5)));
         spawnSnowBurst(
           cx,
           cy,
@@ -810,7 +895,6 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       const bins = surf.bins;
       if (bins.length < 2) return;
 
-      // Check if there's any visible snow on this element
       let maxVal = 0;
       for (let i = 0; i < bins.length; i++) {
         if (bins[i] > maxVal) maxVal = bins[i];
@@ -819,7 +903,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(surf.x, surf.y + 1.5);
+      ctx.moveTo(surf.x, surf.y + 2);
 
       const firstY = surf.y - bins[0];
       ctx.lineTo(surf.x, firstY);
@@ -837,20 +921,49 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       const lastX = surf.x + surf.width;
       const lastY = surf.y - bins[bins.length - 1];
       ctx.lineTo(lastX, lastY);
-      ctx.lineTo(lastX, surf.y + 1.5);
+      ctx.lineTo(lastX, surf.y + 2);
       ctx.closePath();
 
-      // Creamy snow gradient (bright crust top, cool shadow base)
       const grad = ctx.createLinearGradient(0, surf.y - maxVal, 0, surf.y + 2);
       grad.addColorStop(0, '#ffffff');
-      grad.addColorStop(0.55, snowColor);
-      grad.addColorStop(1, 'rgba(186, 220, 248, 0.88)');
+      grad.addColorStop(0.24, snowColor);
+      grad.addColorStop(0.72, '#dbeafe');
+      grad.addColorStop(1, 'rgba(148, 184, 218, 0.96)');
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Subtle crisp rim highlight
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-      ctx.lineWidth = 0.8;
+      // Subtle layered drift contour ridges inside deep snowbanks
+      if (maxVal > 42) {
+        ctx.save();
+        ctx.clip();
+        ctx.strokeStyle = 'rgba(147, 197, 253, 0.28)';
+        ctx.lineWidth = 3;
+        for (let offset = 28; offset < maxVal - 10; offset += 42) {
+          ctx.beginPath();
+          for (let i = 0; i < bins.length; i += 3) {
+            const rx = surf.x + (i + 0.5) * surf.binSize;
+            const ry = surf.y - Math.max(0, bins[i] - offset) + Math.sin(i * 0.28 + offset) * 3;
+            if (i === 0) ctx.moveTo(rx, ry);
+            else ctx.lineTo(rx, ry);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Crisp frost-highlighted top crest
+      ctx.beginPath();
+      ctx.moveTo(surf.x, firstY);
+      for (let i = 0; i < bins.length - 1; i++) {
+        const x0 = surf.x + (i + 0.5) * surf.binSize;
+        const y0 = surf.y - bins[i];
+        const x1 = surf.x + (i + 1.5) * surf.binSize;
+        const y1 = surf.y - bins[i + 1];
+        ctx.quadraticCurveTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5);
+      }
+      ctx.lineTo(lastX, lastY);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 1.5;
       ctx.stroke();
       ctx.restore();
     };
@@ -912,22 +1025,24 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       snowColor = '#f1f5f9'
     ) => {
       if (posture === 'burrowed') {
-        // Wolf burrowed head-first in deep snow with bushy silver tail sticking out & wagging!
-        drawSnowMound(c.x, groundY + 13, snowColor, 24, 13);
+        drawSnowMound(c.x, groundY + 13, snowColor, 26, 14);
         ctx.save();
         ctx.translate(c.x, groundY + 4);
         ctx.scale(c.facing, 1);
-        const wag = Math.sin(c.phase * 7.5) * 0.38;
+        const wag = Math.sin(c.phase * 7.5) * 0.36;
         ctx.save();
         ctx.translate(-3, -2);
-        ctx.rotate(-1.15 + wag);
-        ctx.fillStyle = '#64748b';
+        ctx.rotate(-1.12 + wag);
+        const tailGrad = ctx.createLinearGradient(0, 0, -22, 0);
+        tailGrad.addColorStop(0, '#475569');
+        tailGrad.addColorStop(0.65, '#64748b');
+        tailGrad.addColorStop(1, '#e2e8f0');
+        ctx.fillStyle = tailGrad;
         ctx.beginPath();
-        ctx.ellipse(-8, 0, 12, 5.2, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#cbd5e1';
-        ctx.beginPath();
-        ctx.ellipse(-16, 0, 5, 3.6, 0, 0, Math.PI * 2);
+        ctx.moveTo(0, -2);
+        ctx.quadraticCurveTo(-10, -7, -21, -1);
+        ctx.quadraticCurveTo(-12, 6, 0, 3);
+        ctx.closePath();
         ctx.fill();
         ctx.restore();
         ctx.restore();
@@ -942,269 +1057,359 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         posture === 'howl' || posture === 'faceplant' || posture === 'tree_perch'
           ? 0
           : c.onGround
-          ? Math.sin(c.phase * 2) * (Math.abs(c.vx) > 8 ? 2.4 : 0.7)
+          ? Math.sin(c.phase * 2) * (Math.abs(c.vx) > 8 ? 2.1 : 0.5)
           : 0;
       ctx.translate(0, bob);
 
       if (c.onGround && posture !== 'tree_perch') {
-        ctx.fillStyle = 'rgba(0,0,0,0.3)';
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
         ctx.beginPath();
-        ctx.ellipse(0, 15, 20, 4, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 15, 22, 4.2, 0, 0, Math.PI * 2);
         ctx.fill();
       } else if (posture !== 'tree_perch') {
         const shadowScale = Math.max(0.35, 1 - (groundY - c.y) / 160);
         ctx.fillStyle = `rgba(0,0,0,${0.22 * shadowScale})`;
         ctx.beginPath();
-        ctx.ellipse(0, groundY - c.y + 15, 18 * shadowScale, 3.5 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, groundY - c.y + 15, 20 * shadowScale, 3.6 * shadowScale, 0, 0, Math.PI * 2);
         ctx.fill();
       }
 
       if (posture === 'faceplant') {
-        // Playful snout-in-snow tumble posture
         ctx.save();
         ctx.rotate(0.42);
-        ctx.fillStyle = '#64748b';
+        // Wagging bushy wolf tail sticking up
         ctx.save();
-        ctx.translate(-14, -4);
-        ctx.rotate(-0.9 + Math.sin(c.phase * 6) * 0.25);
+        ctx.translate(-15, -3);
+        ctx.rotate(-0.85 + Math.sin(c.phase * 6) * 0.24);
+        ctx.fillStyle = '#475569';
         ctx.beginPath();
-        ctx.ellipse(-9, 0, 11, 4.8, 0, 0, Math.PI * 2);
+        ctx.moveTo(0, -2);
+        ctx.quadraticCurveTo(-11, -7, -21, 0);
+        ctx.quadraticCurveTo(-10, 6, 0, 3);
+        ctx.closePath();
         ctx.fill();
         ctx.restore();
 
-        ctx.fillStyle = '#7c8ba1';
+        // Muscular body tumbled into snow
+        const coatGrad = ctx.createLinearGradient(-16, -8, 14, 10);
+        coatGrad.addColorStop(0, '#64748b');
+        coatGrad.addColorStop(0.55, '#94a3b8');
+        coatGrad.addColorStop(1, '#e2e8f0');
+        ctx.fillStyle = coatGrad;
         ctx.beginPath();
-        ctx.ellipse(0, 2, 16, 8.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 2, 17, 9, 0, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = scarf2;
-        ctx.lineWidth = 4;
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
         ctx.moveTo(8, -4);
         ctx.lineTo(12, 6);
         ctx.stroke();
         ctx.fillStyle = '#7c8ba1';
         ctx.beginPath();
-        ctx.arc(14, -1, 8, 0, Math.PI * 2);
+        ctx.arc(14, -1, 7.6, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
-        drawSnowMound(14, 12, snowColor, 12, 6);
+        drawSnowMound(14, 12, snowColor, 13, 6.5);
         ctx.restore();
         return;
       }
 
       if (posture === 'howl') {
-        // Seated howling wolf gazing up at the red star
-        const tailWag = Math.sin(c.phase * 3) * 0.16;
+        const tailWag = Math.sin(c.phase * 3) * 0.14;
         ctx.save();
         ctx.translate(-11, 10);
-        ctx.rotate(0.25 + tailWag);
-        ctx.fillStyle = '#64748b';
+        ctx.rotate(0.24 + tailWag);
+        const tg = ctx.createLinearGradient(0, 0, -22, 0);
+        tg.addColorStop(0, '#475569');
+        tg.addColorStop(0.7, '#64748b');
+        tg.addColorStop(1, '#e2e8f0');
+        ctx.fillStyle = tg;
         ctx.beginPath();
-        ctx.ellipse(-10, 0, 12, 5, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#cbd5e1';
-        ctx.beginPath();
-        ctx.ellipse(-17, 0, 4.8, 3.4, 0, 0, Math.PI * 2);
+        ctx.moveTo(0, -2);
+        ctx.quadraticCurveTo(-12, -7, -23, -1);
+        ctx.quadraticCurveTo(-12, 6, 0, 3);
+        ctx.closePath();
         ctx.fill();
         ctx.restore();
 
+        // Folded seated haunch
         ctx.fillStyle = '#475569';
         ctx.beginPath();
-        ctx.ellipse(-4, 7, 11, 8, -0.25, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#7c8ba1';
-        ctx.beginPath();
-        ctx.ellipse(2, 0, 9, 11.5, 0.18, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#e2e8f0';
-        ctx.beginPath();
-        ctx.ellipse(7, 0, 4.5, 8, 0.12, 0, Math.PI * 2);
+        ctx.moveTo(-12, 14);
+        ctx.quadraticCurveTo(-15, 2, -4, 0);
+        ctx.quadraticCurveTo(4, 3, 2, 14);
+        ctx.closePath();
         ctx.fill();
 
-        ctx.strokeStyle = '#475569';
-        ctx.lineWidth = 3.2;
+        // Upright chest & dorsal mantle
+        const sitGrad = ctx.createLinearGradient(-4, -10, 12, 10);
+        sitGrad.addColorStop(0, '#475569');
+        sitGrad.addColorStop(0.55, '#94a3b8');
+        sitGrad.addColorStop(1, '#e2e8f0');
+        ctx.fillStyle = sitGrad;
+        ctx.beginPath();
+        ctx.moveTo(-5, 13);
+        ctx.quadraticCurveTo(-6, -5, 4, -10);
+        ctx.quadraticCurveTo(13, -6, 11, 12);
+        ctx.closePath();
+        ctx.fill();
+
+        // Front planted legs & paws
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 3.1;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(5, 6);
-        ctx.lineTo(6, 15);
-        ctx.moveTo(10, 6);
-        ctx.lineTo(11, 15);
+        ctx.moveTo(4, 4);
+        ctx.lineTo(5.5, 14.5);
+        ctx.moveTo(9, 4);
+        ctx.lineTo(10.5, 14.5);
         ctx.stroke();
 
+        // Draped winter scarf
         ctx.strokeStyle = scarf2;
-        ctx.lineWidth = 4;
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
-        ctx.moveTo(0, -8);
-        ctx.lineTo(9, -3);
+        ctx.moveTo(1, -8);
+        ctx.lineTo(9.5, -3.5);
         ctx.stroke();
 
-        // Head tilted high up howling
+        // Head tilted skyward howling
         ctx.save();
         ctx.translate(6, -13);
-        ctx.rotate(-0.72);
+        ctx.rotate(-0.76);
         ctx.fillStyle = '#7c8ba1';
         ctx.beginPath();
-        ctx.arc(0, 0, 8.4, 0, Math.PI * 2);
+        ctx.ellipse(0, 0, 8.2, 6.8, 0, 0, Math.PI * 2);
         ctx.fill();
-        // Open howling upper/lower muzzle
+        ctx.fillStyle = '#475569';
+        ctx.beginPath();
+        ctx.moveTo(-5, -5);
+        ctx.lineTo(-1, -15);
+        ctx.lineTo(3, -5);
+        ctx.closePath();
+        ctx.fill();
+        // Upper muzzle bridge & open lower jaw
         ctx.fillStyle = '#64748b';
         ctx.beginPath();
-        ctx.moveTo(3, -3.5);
-        ctx.lineTo(15, -2.5);
+        ctx.moveTo(3, -4);
+        ctx.lineTo(16, -2.5);
         ctx.lineTo(4, 0);
         ctx.closePath();
         ctx.fill();
         ctx.fillStyle = '#e2e8f0';
         ctx.beginPath();
         ctx.moveTo(3, 1.8);
-        ctx.lineTo(13, 3.2);
-        ctx.lineTo(3, 4.5);
+        ctx.lineTo(13.5, 3.6);
+        ctx.lineTo(3, 4.6);
         ctx.closePath();
         ctx.fill();
         ctx.fillStyle = '#0f172a';
         ctx.beginPath();
-        ctx.arc(14.5, -2.2, 1.7, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#475569';
-        ctx.beginPath();
-        ctx.moveTo(-4, -6);
-        ctx.lineTo(-1, -15);
-        ctx.lineTo(3, -6);
-        ctx.closePath();
+        ctx.arc(15.5, -2.2, 1.7, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#fbbf24';
         ctx.beginPath();
-        ctx.arc(3.5, -2, 1.5, 0, Math.PI * 2);
+        ctx.ellipse(3.5, -2, 1.7, 1.1, -0.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
         ctx.restore();
         return;
       }
 
-      // Bushy silver-tipped wolf tail
-      const tailWag = Math.sin(c.phase * 3.2) * 0.24;
+      // === REALISTIC TIMBER WOLF RUNNING / STANDING ANATOMY ===
+      const stride = Math.abs(c.vx) > 6 ? Math.sin(c.phase * 2.4) * 6.5 : 0;
+
+      // Far-side articulated legs (subtly darker for 3D depth)
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 2.9;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-11, 4);
+      ctx.lineTo(-13.5 - stride * 0.45, 9.5);
+      ctx.lineTo(-11 - stride * 0.7, 14.5);
+      ctx.moveTo(8, 5);
+      ctx.lineTo(9.5 + stride * 0.4, 10);
+      ctx.lineTo(8.5 + stride * 0.75, 14.5);
+      ctx.stroke();
+
+      // Lush plumed tail with dark guard hair top & silver tip
+      const tailWag = Math.sin(c.phase * 3.1) * 0.2;
       ctx.save();
-      ctx.translate(-15, 1);
-      ctx.rotate(-0.28 + tailWag);
-      ctx.fillStyle = '#64748b';
+      ctx.translate(-16, -0.5);
+      ctx.rotate(0.28 + tailWag);
+      const wolfTailGrad = ctx.createLinearGradient(0, -4, -22, 4);
+      wolfTailGrad.addColorStop(0, '#475569');
+      wolfTailGrad.addColorStop(0.55, '#64748b');
+      wolfTailGrad.addColorStop(0.85, '#94a3b8');
+      wolfTailGrad.addColorStop(1, '#e2e8f0');
+      ctx.fillStyle = wolfTailGrad;
       ctx.beginPath();
-      ctx.ellipse(-10, 0, 12.5, 5.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#cbd5e1';
-      ctx.beginPath();
-      ctx.ellipse(-17, 0, 5, 3.5, 0, 0, Math.PI * 2);
+      ctx.moveTo(0, -2.5);
+      ctx.bezierCurveTo(-8, -7.5, -18, -5, -24, 1);
+      ctx.bezierCurveTo(-18, 6.5, -8, 6, 0, 3);
+      ctx.closePath();
       ctx.fill();
       ctx.restore();
 
-      // Stride legs
-      const stride = Math.abs(c.vx) > 6 ? Math.sin(c.phase * 2.4) * 6 : 0;
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 3.4;
-      ctx.lineCap = 'round';
+      // Muscular wolf body silhouette (sloping back, deep ribcage, tucked flank)
+      const bodyGrad = ctx.createLinearGradient(-16, -9, 12, 11);
+      bodyGrad.addColorStop(0, '#3f4d63');
+      bodyGrad.addColorStop(0.42, '#7c8ba1');
+      bodyGrad.addColorStop(0.78, '#cbd5e1');
+      bodyGrad.addColorStop(1, '#f1f5f9');
+      ctx.fillStyle = bodyGrad;
       ctx.beginPath();
-      ctx.moveTo(-10, 7);
-      ctx.lineTo(-11 - stride * 0.6, 15);
-      ctx.moveTo(-4, 7);
-      ctx.lineTo(-3 + stride * 0.6, 15);
-      ctx.moveTo(7, 7);
-      ctx.lineTo(6 - stride * 0.6, 15);
-      ctx.moveTo(12, 7);
-      ctx.lineTo(13 + stride * 0.6, 15);
-      ctx.stroke();
-
-      // Sleek silver-grey wolf torso
-      ctx.fillStyle = '#7c8ba1';
-      ctx.beginPath();
-      ctx.ellipse(0, 2, 16.5, 8.8, 0, 0, Math.PI * 2);
+      ctx.moveTo(-16, -2);
+      ctx.bezierCurveTo(-12, -8.5, -2, -8, 6, -8.5);
+      ctx.bezierCurveTo(13, -9, 16, -3, 14.5, 4);
+      ctx.bezierCurveTo(12, 10, 4, 10, -2, 7.5);
+      ctx.bezierCurveTo(-8, 6, -13, 8.5, -16, 4.5);
+      ctx.closePath();
       ctx.fill();
 
-      // Darker dorsal fur ridge
-      ctx.fillStyle = '#475569';
+      // Thick winter neck & shoulder ruff + dark dorsal saddle fur
+      ctx.fillStyle = 'rgba(30, 41, 59, 0.45)';
       ctx.beginPath();
-      ctx.ellipse(-2, -3.5, 12, 3.8, -0.05, 0, Math.PI * 2);
+      ctx.moveTo(-13, -4);
+      ctx.quadraticCurveTo(-2, -9.5, 9, -7.5);
+      ctx.quadraticCurveTo(3, -3.5, -11, -1.5);
+      ctx.closePath();
       ctx.fill();
 
-      // Pale winter chest ruff
+      // Cream chest ruff & underbelly highlights
       ctx.fillStyle = '#e2e8f0';
       ctx.beginPath();
-      ctx.ellipse(10, 3.5, 6.2, 6.8, 0.2, 0, Math.PI * 2);
+      ctx.ellipse(10.5, 3, 5.2, 6.2, 0.25, 0, Math.PI * 2);
       ctx.fill();
 
-      // Warm scarf
-      ctx.strokeStyle = scarf2;
-      ctx.lineWidth = 4;
+      // Near-side articulated hind hock & front leg with dark paw tips
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 3.2;
       ctx.beginPath();
-      ctx.moveTo(7, -4);
-      ctx.lineTo(12, 6);
-      ctx.stroke();
-      ctx.strokeStyle = scarf1;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.moveTo(5, 0);
-      ctx.lineTo(-1, 6 + Math.sin(c.phase * 2) * 1.6);
+      ctx.moveTo(-12, 2);
+      ctx.lineTo(-15 + stride * 0.4, 9);
+      ctx.lineTo(-12 + stride * 0.75, 14.8);
+      ctx.moveTo(10.5, 3);
+      ctx.lineTo(11 - stride * 0.35, 9.5);
+      ctx.lineTo(12.5 - stride * 0.7, 14.8);
       ctx.stroke();
 
-      // Wolf Head (sniffing downward if 'sniff')
+      // Paws
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.ellipse(-11.5 + stride * 0.75, 15, 2.8, 1.4, 0, 0, Math.PI * 2);
+      ctx.ellipse(13 - stride * 0.7, 15, 2.8, 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle cozy festive neck scarf tucked into winter ruff
+      ctx.strokeStyle = scarf2;
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(6.5, -5.5);
+      ctx.quadraticCurveTo(10, 0, 12.5, 5);
+      ctx.stroke();
+      ctx.strokeStyle = scarf1;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      ctx.moveTo(7, -1);
+      ctx.quadraticCurveTo(2, 3, -1, 6.5 + Math.sin(c.phase * 2) * 1.4);
+      ctx.stroke();
+
+      // Contoured wolf skull, cheek ruff, snout & ears
       ctx.save();
-      ctx.translate(13, -6);
+      ctx.translate(13.5, -6.5);
       if (posture === 'sniff') {
         ctx.rotate(0.45 + Math.sin(c.phase * 6) * 0.08);
       }
-      ctx.fillStyle = '#7c8ba1';
-      ctx.beginPath();
-      ctx.arc(0, 0, 8.6, 0, Math.PI * 2);
-      ctx.fill();
 
-      // Longer wolf muzzle
-      ctx.fillStyle = '#e2e8f0';
-      ctx.beginPath();
-      ctx.moveTo(1, 1);
-      ctx.lineTo(12.5, 3.5);
-      ctx.lineTo(1.5, 7);
-      ctx.closePath();
-      ctx.fill();
+      // Cranium & fluffy silver cheek ruff
       ctx.fillStyle = '#64748b';
       ctx.beginPath();
-      ctx.moveTo(3, -2);
-      ctx.lineTo(12.5, 3.5);
-      ctx.lineTo(1.5, 2);
+      ctx.moveTo(-6.5, -5.5);
+      ctx.bezierCurveTo(-2, -9.5, 5, -8, 7.5, -2.5);
+      ctx.lineTo(15.5, 0.5);
+      ctx.lineTo(15, 3.2);
+      ctx.bezierCurveTo(9, 4.8, 3, 6.5, -3.5, 5.5);
+      ctx.bezierCurveTo(-7.5, 4, -8.5, -1.5, -6.5, -5.5);
       ctx.closePath();
       ctx.fill();
 
-      // Nose
-      ctx.fillStyle = '#0f172a';
+      // Pale wolf muzzle & cheek beard
+      ctx.fillStyle = '#e2e8f0';
       ctx.beginPath();
-      ctx.arc(12, 3, 1.9, 0, Math.PI * 2);
+      ctx.moveTo(-3.5, 1.5);
+      ctx.quadraticCurveTo(4, 0, 15.2, 2.2);
+      ctx.lineTo(14.2, 4.2);
+      ctx.quadraticCurveTo(5, 6.2, -3.5, 5.2);
+      ctx.closePath();
       ctx.fill();
 
-      // Pointed wolf ears
-      const earLift = c.excited > 0 ? -2.2 : 0;
+      // Sloped dark muzzle bridge
       ctx.fillStyle = '#475569';
       ctx.beginPath();
-      ctx.moveTo(-6, -6);
-      ctx.lineTo(-3, -16 + earLift);
-      ctx.lineTo(0.5, -6);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#7c8ba1';
-      ctx.beginPath();
-      ctx.moveTo(-1.5, -6);
-      ctx.lineTo(2.5, -17 + earLift);
-      ctx.lineTo(5, -5);
+      ctx.moveTo(2, -3.2);
+      ctx.lineTo(15.6, 1.0);
+      ctx.lineTo(15.0, 2.4);
+      ctx.lineTo(3, 0.5);
       ctx.closePath();
       ctx.fill();
 
-      // Bright amber wolf eye
-      ctx.fillStyle = '#fbbf24';
+      // Wet black nose + specular dot
+      ctx.fillStyle = '#0f172a';
       ctx.beginPath();
-      ctx.arc(3.5, -1, 1.7, 0, Math.PI * 2);
+      ctx.ellipse(15.3, 1.7, 1.8, 1.3, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(15.0, 1.3, 0.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Pointed ears with warm cream interior fur tufts
+      const earLift = c.excited > 0 ? -2.2 : 0;
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.moveTo(-5.5, -5.5);
+      ctx.lineTo(-2.8, -16.5 + earLift);
+      ctx.lineTo(0.8, -6.2);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.moveTo(-1.2, -6);
+      ctx.lineTo(2.4, -17.5 + earLift);
+      ctx.lineTo(5.2, -5.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(0.2, -6.5);
+      ctx.lineTo(2.3, -13.5 + earLift);
+      ctx.lineTo(3.8, -6.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Piercing almond amber wolf eye with dark brow rim
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.ellipse(4.2, -1.7, 2.2, 1.45, -0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.ellipse(4.2, -1.7, 1.65, 1.15, -0.15, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#0f172a';
       ctx.beginPath();
-      ctx.arc(3.8, -1, 0.95, 0, Math.PI * 2);
+      ctx.arc(4.4, -1.7, 0.75, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(4.8, -2.1, 0.45, 0, Math.PI * 2);
+      ctx.fill();
 
+      ctx.restore();
       ctx.restore();
     };
 
@@ -1223,158 +1428,186 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       const bob = sitting
         ? 0
         : c.onGround
-        ? Math.sin(c.phase * 2) * (Math.abs(c.vx) > 8 ? 2.2 : 0.6)
+        ? Math.sin(c.phase * 2) * (Math.abs(c.vx) > 8 ? 2.0 : 0.45)
         : 0;
       ctx.translate(0, bob);
 
       if (c.onGround) {
-        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.fillStyle = 'rgba(0,0,0,0.26)';
         ctx.beginPath();
-        ctx.ellipse(0, 14, sitting ? 14 : 17, 3.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 14.5, sitting ? 14 : 18, 3.5, 0, 0, Math.PI * 2);
         ctx.fill();
       } else {
         const shadowScale = Math.max(0.35, 1 - (groundY - c.y) / 160);
         ctx.fillStyle = `rgba(0,0,0,${0.22 * shadowScale})`;
         ctx.beginPath();
-        ctx.ellipse(0, groundY - c.y + 14, 15 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, groundY - c.y + 14.5, 16 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
         ctx.fill();
       }
 
       if (c.curled && !sitting) {
-        ctx.fillStyle = '#e06d35';
+        const curlGrad = ctx.createRadialGradient(-3, 2, 2, 0, 6, 16);
+        curlGrad.addColorStop(0, '#fb923c');
+        curlGrad.addColorStop(0.7, '#ea580c');
+        curlGrad.addColorStop(1, '#9a3412');
+        ctx.fillStyle = curlGrad;
         ctx.beginPath();
-        ctx.ellipse(0, 6, 15, 9, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, 6, 15, 8.5, 0, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#d45a24';
+        ctx.fillStyle = '#c2410c';
         ctx.beginPath();
-        ctx.ellipse(9, 7, 9, 5.5, -0.25, 0, Math.PI * 2);
+        ctx.ellipse(9, 7, 9.5, 5.2, -0.22, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#fffaf4';
         ctx.beginPath();
-        ctx.ellipse(15, 6, 4.5, 3.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(15.5, 6, 4.6, 3.4, 0, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#e06d35';
+        ctx.fillStyle = '#ea580c';
         ctx.beginPath();
-        ctx.arc(-8, 2, 7.5, 0, Math.PI * 2);
+        ctx.arc(-7.5, 2, 7.2, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = scarf1;
-        ctx.lineWidth = 3.5;
-        ctx.beginPath();
-        ctx.arc(-4, 5, 6, 0.4, 2.2);
-        ctx.stroke();
         ctx.restore();
         return;
       }
 
       if (sitting) {
-        // Seated Fox looking up attentively beneath the tree
-        const tailWag = Math.sin(c.phase * 4.2) * 0.25;
+        // === REALISTIC SEATED RED FOX WATCHING CROW & CHEESE ===
+        const tailWag = Math.sin(c.phase * 4.2) * 0.22;
         ctx.save();
-        ctx.translate(-9, 9);
-        ctx.rotate(0.2 + tailWag);
-        ctx.fillStyle = '#e06d35';
+        ctx.translate(-9, 9.5);
+        ctx.rotate(0.22 + tailWag);
+        const fTail = ctx.createLinearGradient(0, 0, -23, 0);
+        fTail.addColorStop(0, '#c2410c');
+        fTail.addColorStop(0.68, '#ea580c');
+        fTail.addColorStop(0.76, '#fffaf2');
+        fTail.addColorStop(1, '#ffffff');
+        ctx.fillStyle = fTail;
         ctx.beginPath();
-        ctx.ellipse(-9, 0, 11, 5, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#fffaf2';
-        ctx.beginPath();
-        ctx.ellipse(-16, 0, 4.8, 3.5, 0, 0, Math.PI * 2);
+        ctx.moveTo(0, -2.5);
+        ctx.bezierCurveTo(-8, -8, -18, -5.5, -24, 0);
+        ctx.bezierCurveTo(-18, 6.5, -8, 6, 0, 3);
+        ctx.closePath();
         ctx.fill();
         ctx.restore();
 
-        // Seated haunches & upright torso
-        ctx.fillStyle = '#d45a24';
+        // Seated haunches & russet upright back
+        ctx.fillStyle = '#c2410c';
         ctx.beginPath();
-        ctx.ellipse(-3, 7, 10, 7.5, -0.2, 0, Math.PI * 2);
+        ctx.moveTo(-11, 13.5);
+        ctx.quadraticCurveTo(-12, 1, -2, -1);
+        ctx.quadraticCurveTo(4, 3, 2, 13.5);
+        ctx.closePath();
         ctx.fill();
 
-        ctx.fillStyle = '#e06d35';
+        const sitFoxGrad = ctx.createLinearGradient(-4, -9, 10, 11);
+        sitFoxGrad.addColorStop(0, '#ea580c');
+        sitFoxGrad.addColorStop(0.65, '#fb923c');
+        sitFoxGrad.addColorStop(1, '#fff8ef');
+        ctx.fillStyle = sitFoxGrad;
         ctx.beginPath();
-        ctx.ellipse(2, 1, 8.5, 10.5, 0.15, 0, Math.PI * 2);
+        ctx.moveTo(-4, 13);
+        ctx.bezierCurveTo(-4, -2, 0, -10, 5, -10.5);
+        ctx.bezierCurveTo(10.5, -9, 11.5, 4, 9.5, 13);
+        ctx.closePath();
         ctx.fill();
 
+        // Creamy chest bib
         ctx.fillStyle = '#fff8ef';
         ctx.beginPath();
-        ctx.ellipse(6.5, 1, 4.2, 7.5, 0.1, 0, Math.PI * 2);
+        ctx.ellipse(7.2, 0.5, 3.6, 7.2, 0.14, 0, Math.PI * 2);
         ctx.fill();
 
-        // Neatly planted front legs
-        ctx.strokeStyle = '#3b241d';
-        ctx.lineWidth = 3;
+        // Characteristic black fox stockings & slender paws
+        ctx.strokeStyle = '#1c1917';
+        ctx.lineWidth = 2.7;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(4, 6);
+        ctx.moveTo(4.2, 6);
         ctx.lineTo(5, 14);
-        ctx.moveTo(8, 6);
+        ctx.moveTo(8.2, 6);
         ctx.lineTo(9, 14);
         ctx.stroke();
 
-        // Scarf
+        // Scarf ribbon
         ctx.strokeStyle = scarf1;
-        ctx.lineWidth = 3.8;
+        ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.moveTo(1, -6);
-        ctx.lineTo(8, -2);
+        ctx.moveTo(1.5, -6.5);
+        ctx.lineTo(8.5, -2.5);
         ctx.stroke();
         ctx.strokeStyle = scarf2;
-        ctx.lineWidth = 2.4;
+        ctx.lineWidth = 2.1;
         ctx.beginPath();
-        ctx.moveTo(2, -4);
-        ctx.lineTo(-3, 3);
+        ctx.moveTo(2.5, -4.5);
+        ctx.lineTo(-2.5, 2.5);
         ctx.stroke();
 
-        // Tilted head gazing up at the Crow & cheese
+        // Tilted vulpine head gazing upward
         ctx.save();
-        ctx.translate(6, -11);
+        ctx.translate(6, -11.5);
         ctx.rotate(lookingUp ? -0.36 : -0.1);
 
-        ctx.fillStyle = '#e06d35';
+        ctx.fillStyle = '#ea580c';
         ctx.beginPath();
-        ctx.arc(0, 0, 7.8, 0, Math.PI * 2);
+        ctx.ellipse(0, 0, 7.6, 6.2, 0, 0, Math.PI * 2);
         ctx.fill();
 
+        // White cheek & slender muzzle
         ctx.fillStyle = '#fff8ef';
         ctx.beginPath();
-        ctx.moveTo(2, 1);
-        ctx.lineTo(13, 2);
-        ctx.lineTo(3, 5);
+        ctx.moveTo(0, 1);
+        ctx.quadraticCurveTo(6, 0.5, 14, 2);
+        ctx.quadraticCurveTo(7, 5.8, -1, 4.5);
         ctx.closePath();
         ctx.fill();
-        ctx.fillStyle = '#e06d35';
+        ctx.fillStyle = '#ea580c';
         ctx.beginPath();
-        ctx.moveTo(3, -2);
-        ctx.lineTo(13, 2);
-        ctx.lineTo(2, 2);
-        ctx.closePath();
-        ctx.fill();
-
-        ctx.fillStyle = '#1e1b18';
-        ctx.beginPath();
-        ctx.arc(12.5, 1.5, 1.7, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.fillStyle = '#c85522';
-        ctx.beginPath();
-        ctx.moveTo(-4, -6);
-        ctx.lineTo(-1, -15);
-        ctx.lineTo(2, -6);
-        ctx.closePath();
-        ctx.fill();
-        ctx.fillStyle = '#e06d35';
-        ctx.beginPath();
-        ctx.moveTo(0, -6);
-        ctx.lineTo(4, -16);
-        ctx.lineTo(6, -5);
+        ctx.moveTo(2, -2.6);
+        ctx.lineTo(14.2, 1.5);
+        ctx.lineTo(2, 2.0);
         ctx.closePath();
         ctx.fill();
 
-        ctx.fillStyle = '#14171f';
+        ctx.fillStyle = '#1c1917';
         ctx.beginPath();
-        ctx.arc(4, -1.5, 1.5, 0, Math.PI * 2);
+        ctx.arc(13.8, 1.6, 1.6, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Large triangular ears with dark velvety backs
+        ctx.fillStyle = '#1c1917';
+        ctx.beginPath();
+        ctx.moveTo(-4.5, -5);
+        ctx.lineTo(-1.2, -16);
+        ctx.lineTo(2.2, -5.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ea580c';
+        ctx.beginPath();
+        ctx.moveTo(0, -5.5);
+        ctx.lineTo(4.2, -16.5);
+        ctx.lineTo(6.2, -4.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#fef3c7';
+        ctx.beginPath();
+        ctx.moveTo(1.2, -5.5);
+        ctx.lineTo(3.8, -13);
+        ctx.lineTo(5, -5.2);
+        ctx.closePath();
+        ctx.fill();
+
+        // Hazel-amber fox eye
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.ellipse(4.1, -1.6, 1.6, 1.15, -0.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.ellipse(4.3, -1.6, 0.55, 1.0, 0, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.beginPath();
-        ctx.arc(4.5, -2, 0.55, 0, Math.PI * 2);
+        ctx.arc(4.6, -2.0, 0.45, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.restore();
@@ -1382,107 +1615,173 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         return;
       }
 
-      const tailWag = Math.sin(c.phase * 3.5) * 0.22;
+      // === REALISTIC RED FOX TROTTING / RUNNING ===
+      const stride = Math.abs(c.vx) > 6 ? Math.sin(c.phase * 2.3) * 5.6 : 0;
+
+      // Far-side slender black-stocking legs
+      ctx.strokeStyle = '#9a3412';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-9, 4);
+      ctx.lineTo(-10.5 - stride * 0.45, 9);
+      ctx.moveTo(6.5, 4);
+      ctx.lineTo(7.5 + stride * 0.45, 9);
+      ctx.stroke();
+      ctx.strokeStyle = '#1c1917';
+      ctx.beginPath();
+      ctx.moveTo(-10.5 - stride * 0.45, 9);
+      ctx.lineTo(-8.5 - stride * 0.65, 14.2);
+      ctx.moveTo(7.5 + stride * 0.45, 9);
+      ctx.lineTo(8 + stride * 0.65, 14.2);
+      ctx.stroke();
+
+      // Thick plumed russet brush tail with crisp white tip
+      const tailWag = Math.sin(c.phase * 3.4) * 0.19;
       ctx.save();
-      ctx.translate(-12, 2);
-      ctx.rotate(-0.35 + tailWag);
-      ctx.fillStyle = '#e06d35';
+      ctx.translate(-14, 0.5);
+      ctx.rotate(0.24 + tailWag);
+      const foxTailGrad = ctx.createLinearGradient(0, 0, -24, 0);
+      foxTailGrad.addColorStop(0, '#c2410c');
+      foxTailGrad.addColorStop(0.65, '#ea580c');
+      foxTailGrad.addColorStop(0.73, '#fffaf2');
+      foxTailGrad.addColorStop(1, '#ffffff');
+      ctx.fillStyle = foxTailGrad;
       ctx.beginPath();
-      ctx.ellipse(-9, 0, 11, 5.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#fffaf2';
-      ctx.beginPath();
-      ctx.ellipse(-16, 0, 5, 3.8, 0, 0, Math.PI * 2);
+      ctx.moveTo(0, -2);
+      ctx.bezierCurveTo(-8, -8, -19, -5.5, -25, 0.5);
+      ctx.bezierCurveTo(-18, 6.5, -8, 6, 0, 3);
+      ctx.closePath();
       ctx.fill();
       ctx.restore();
 
-      const stride = Math.abs(c.vx) > 6 ? Math.sin(c.phase * 2.2) * 5 : 0;
-      ctx.strokeStyle = '#3b241d';
-      ctx.lineWidth = 3;
-      ctx.lineCap = 'round';
+      // Lithe contoured vulpine torso
+      const foxBodyGrad = ctx.createLinearGradient(-15, -7, 12, 10);
+      foxBodyGrad.addColorStop(0, '#c2410c');
+      foxBodyGrad.addColorStop(0.45, '#ea580c');
+      foxBodyGrad.addColorStop(0.82, '#fb923c');
+      foxBodyGrad.addColorStop(1, '#fff8ef');
+      ctx.fillStyle = foxBodyGrad;
       ctx.beginPath();
-      ctx.moveTo(-8, 7);
-      ctx.lineTo(-9 - stride * 0.6, 14);
-      ctx.moveTo(-3, 7);
-      ctx.lineTo(-2 + stride * 0.6, 14);
-      ctx.moveTo(6, 7);
-      ctx.lineTo(5 - stride * 0.6, 14);
-      ctx.moveTo(10, 7);
-      ctx.lineTo(11 + stride * 0.6, 14);
-      ctx.stroke();
-
-      ctx.fillStyle = '#e06d35';
-      ctx.beginPath();
-      ctx.ellipse(0, 3, 14, 8, 0, 0, Math.PI * 2);
+      ctx.moveTo(-14.5, -1);
+      ctx.bezierCurveTo(-10, -7, 0, -7, 8, -7);
+      ctx.bezierCurveTo(13, -7, 14.5, -1, 13, 4.5);
+      ctx.bezierCurveTo(10, 9.5, 2, 9, -4, 7);
+      ctx.bezierCurveTo(-9, 6.5, -13, 7.5, -14.5, 4);
+      ctx.closePath();
       ctx.fill();
 
+      // Creamy throat bib
       ctx.fillStyle = '#fff8ef';
       ctx.beginPath();
-      ctx.ellipse(9, 4, 5.5, 6, 0.2, 0, Math.PI * 2);
+      ctx.ellipse(9.5, 3, 4.6, 5.2, 0.25, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = scarf1;
-      ctx.lineWidth = 4;
+      // Near-side articulated limbs with black fox stockings
+      ctx.strokeStyle = '#ea580c';
+      ctx.lineWidth = 2.8;
       ctx.beginPath();
-      ctx.moveTo(6, -3);
-      ctx.lineTo(11, 6);
+      ctx.moveTo(-10, 3);
+      ctx.lineTo(-12.5 + stride * 0.4, 8.8);
+      ctx.moveTo(9.5, 3);
+      ctx.lineTo(10 - stride * 0.4, 8.8);
+      ctx.stroke();
+      ctx.strokeStyle = '#1c1917';
+      ctx.beginPath();
+      ctx.moveTo(-12.5 + stride * 0.4, 8.8);
+      ctx.lineTo(-10.5 + stride * 0.65, 14.4);
+      ctx.moveTo(10 - stride * 0.4, 8.8);
+      ctx.lineTo(11.5 - stride * 0.65, 14.4);
+      ctx.stroke();
+
+      // Cozy draped scarf
+      ctx.strokeStyle = scarf1;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(6, -4.5);
+      ctx.quadraticCurveTo(9, 0.5, 11.5, 5);
       ctx.stroke();
       ctx.strokeStyle = scarf2;
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.1;
       ctx.beginPath();
-      ctx.moveTo(4, 0);
-      ctx.lineTo(-1, 6 + Math.sin(c.phase * 2) * 1.5);
+      ctx.moveTo(6, -1);
+      ctx.quadraticCurveTo(1, 3, -1.5, 6 + Math.sin(c.phase * 2) * 1.4);
       ctx.stroke();
 
-      ctx.fillStyle = '#e06d35';
+      // Sculpted vulpine head
+      ctx.save();
+      ctx.translate(12, -5.5);
+      ctx.fillStyle = '#ea580c';
       ctx.beginPath();
-      ctx.arc(11, -5, 8, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 7.6, 6.2, 0, 0, Math.PI * 2);
       ctx.fill();
 
+      // White cheeks & tapered muzzle
       ctx.fillStyle = '#fff8ef';
       ctx.beginPath();
-      ctx.moveTo(12, -4);
-      ctx.lineTo(22, -2);
-      ctx.lineTo(13, 1);
+      ctx.moveTo(-2, 1.5);
+      ctx.quadraticCurveTo(5, 0.5, 13.8, 2);
+      ctx.quadraticCurveTo(6, 5.8, -2.5, 4.8);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#e06d35';
+      ctx.fillStyle = '#ea580c';
       ctx.beginPath();
-      ctx.moveTo(14, -7);
-      ctx.lineTo(22, -2);
-      ctx.lineTo(13, -3);
+      ctx.moveTo(2, -2.6);
+      ctx.lineTo(14, 1.5);
+      ctx.lineTo(2, 1.8);
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = '#1e1b18';
+      // Subtle dark fox tear-mark & wet nose
+      ctx.strokeStyle = 'rgba(28, 25, 23, 0.65)';
+      ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.arc(21.5, -2.5, 1.8, 0, Math.PI * 2);
+      ctx.moveTo(4.5, -1);
+      ctx.lineTo(11, 1.4);
+      ctx.stroke();
+      ctx.fillStyle = '#1c1917';
+      ctx.beginPath();
+      ctx.arc(13.8, 1.6, 1.65, 0, Math.PI * 2);
       ctx.fill();
 
+      // Tall fox ears with black outer edge & warm inner fur
       const earLift = c.excited > 0 ? -2 : 0;
-      ctx.fillStyle = '#c85522';
+      ctx.fillStyle = '#1c1917';
       ctx.beginPath();
-      ctx.moveTo(6, -11);
-      ctx.lineTo(9, -20 + earLift);
-      ctx.lineTo(12, -11);
+      ctx.moveTo(-5, -4.5);
+      ctx.lineTo(-1.5, -15.5 + earLift);
+      ctx.lineTo(2, -5.2);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#e06d35';
+      ctx.fillStyle = '#ea580c';
       ctx.beginPath();
-      ctx.moveTo(10, -11);
-      ctx.lineTo(14, -21 + earLift);
-      ctx.lineTo(16, -10);
+      ctx.moveTo(-0.5, -5);
+      ctx.lineTo(3.8, -16.5 + earLift);
+      ctx.lineTo(5.8, -4.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.moveTo(1.0, -5);
+      ctx.lineTo(3.4, -12.8 + earLift);
+      ctx.lineTo(4.6, -4.8);
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = '#14171f';
+      // Hazel fox eye with slit glint
+      ctx.fillStyle = '#f59e0b';
       ctx.beginPath();
-      ctx.arc(14.5, -6, 1.5, 0, Math.PI * 2);
+      ctx.ellipse(3.6, -1.6, 1.65, 1.2, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.ellipse(3.8, -1.6, 0.55, 1.0, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.arc(15, -6.5, 0.55, 0, Math.PI * 2);
+      ctx.arc(4.2, -2.0, 0.45, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
 
       ctx.restore();
     };
@@ -1495,32 +1794,29 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       snowColor = '#f1f5f9'
     ) => {
       if (posture === 'burrowed') {
-        // Bunny burrowed in deep snow: twitching long ears + cottontail sticking out of drift!
-        drawSnowMound(c.x, groundY + 13, snowColor, 20, 11);
+        drawSnowMound(c.x, groundY + 13, snowColor, 22, 12);
         ctx.save();
         ctx.translate(c.x, groundY + 2);
         ctx.scale(c.facing, 1);
-        const earTwitch = Math.sin(c.phase * 7) * 0.24;
-        ctx.save();
-        ctx.translate(2, 0);
-        ctx.rotate(-0.18 + earTwitch);
-        ctx.fillStyle = '#f8fafc';
-        ctx.beginPath();
-        ctx.ellipse(0, -7, 2.7, 7.5, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#f9a8d4';
-        ctx.beginPath();
-        ctx.ellipse(0, -7, 1.3, 5, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-        ctx.save();
-        ctx.translate(6, 0);
-        ctx.rotate(0.14 - earTwitch * 0.8);
-        ctx.fillStyle = '#e2e8f0';
-        ctx.beginPath();
-        ctx.ellipse(0, -6.5, 2.5, 7, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+        const earTwitch = Math.sin(c.phase * 7) * 0.22;
+        // Two realistic arctic-hare ears with black tips & cotton tail peeking out
+        [
+          { ox: 2, rot: -0.2 + earTwitch, len: 8.5, col: '#f8fafc' },
+          { ox: 6, rot: 0.14 - earTwitch * 0.8, len: 8, col: '#e2e8f0' },
+        ].forEach((ear) => {
+          ctx.save();
+          ctx.translate(ear.ox, 0);
+          ctx.rotate(ear.rot);
+          ctx.fillStyle = ear.col;
+          ctx.beginPath();
+          ctx.ellipse(0, -ear.len, 2.5, ear.len, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#1e293b';
+          ctx.beginPath();
+          ctx.ellipse(0, -ear.len * 1.85, 1.7, 2.2, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
         ctx.fillStyle = '#ffffff';
         ctx.beginPath();
         ctx.arc(-9, 2, 3.6, 0, Math.PI * 2);
@@ -1535,52 +1831,59 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
       if (posture !== 'tree_perch') {
         const shadowScale = c.onGround ? 1 : Math.max(0.4, 1 - (groundY - c.y) / 120);
-        ctx.fillStyle = `rgba(0,0,0,${0.24 * shadowScale})`;
+        ctx.fillStyle = `rgba(0,0,0,${0.22 * shadowScale})`;
         ctx.beginPath();
-        ctx.ellipse(0, groundY - c.y + 11, 11 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, groundY - c.y + 11.5, 12.5 * shadowScale, 3 * shadowScale, 0, 0, Math.PI * 2);
         ctx.fill();
       }
 
       if (posture === 'slide') {
-        // Aerodynamic snow-belly slide pose with ears swept back
+        // Aerodynamic belly slide on snow crest with long trailing snowshoe hind feet
         ctx.translate(0, 4);
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.ellipse(-14, 4.5, 6.5, 2.2, -0.05, 0, Math.PI * 2);
+        ctx.fill();
         ctx.fillStyle = '#ffffff';
         ctx.beginPath();
-        ctx.arc(-13, 1, 3.8, 0, Math.PI * 2);
+        ctx.arc(-12, 0.5, 3.8, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#f4f7fb';
+        const hareGrad = ctx.createLinearGradient(-10, -4, 12, 8);
+        hareGrad.addColorStop(0, '#f8fafc');
+        hareGrad.addColorStop(1, '#cbd5e1');
+        ctx.fillStyle = hareGrad;
         ctx.beginPath();
-        ctx.ellipse(0, 2, 13, 6.2, 0.08, 0, Math.PI * 2);
+        ctx.ellipse(0, 2, 13, 6.0, 0.06, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = scarf1;
-        ctx.lineWidth = 3;
+        ctx.lineWidth = 2.6;
         ctx.beginPath();
         ctx.moveTo(5, -2);
         ctx.lineTo(-4, 2);
         ctx.stroke();
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#ffffff';
         ctx.beginPath();
-        ctx.arc(10, -2, 6.2, 0, Math.PI * 2);
+        ctx.ellipse(10.5, -2, 6.2, 5.2, 0.1, 0, Math.PI * 2);
         ctx.fill();
         ctx.save();
         ctx.translate(6, -6);
-        ctx.rotate(-1.25);
+        ctx.rotate(-1.28);
         ctx.fillStyle = '#f8fafc';
         ctx.beginPath();
-        ctx.ellipse(0, -7, 2.5, 7.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, -8, 2.4, 8.5, 0, 0, Math.PI * 2);
         ctx.fill();
-        ctx.fillStyle = '#f9a8d4';
+        ctx.fillStyle = '#1e293b';
         ctx.beginPath();
-        ctx.ellipse(0, -7, 1.2, 5, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, -15, 1.5, 2.2, 0, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
         ctx.fillStyle = '#1e293b';
         ctx.beginPath();
-        ctx.arc(12.2, -3, 1.3, 0, Math.PI * 2);
+        ctx.arc(12.2, -2.8, 1.35, 0, Math.PI * 2);
         ctx.fill();
         ctx.fillStyle = '#fb7185';
         ctx.beginPath();
-        ctx.arc(15.6, -1.5, 1.3, 0, Math.PI * 2);
+        ctx.arc(16.2, -1.2, 1.2, 0, Math.PI * 2);
         ctx.fill();
         ctx.restore();
         return;
@@ -1590,69 +1893,130 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         ctx.translate(0, -Math.abs(Math.sin(c.phase * 7)) * 3.5);
       }
 
+      // === REALISTIC WINTER ARCTIC HARE (ЗАЯЦ-БЕЛЯК) ===
+      // Cotton powder-puff tail
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.arc(-10, 3, 4.2, 0, Math.PI * 2);
+      ctx.arc(-11.5, 3, 4.0, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#f4f7fb';
+      // Long snowshoe hind foot & folded muscular thigh
+      ctx.fillStyle = '#cbd5e1';
       ctx.beginPath();
-      ctx.ellipse(0, 2, 10, 8.5, posture === 'howl' ? -0.35 : -0.15, 0, Math.PI * 2);
+      ctx.ellipse(-3, 9.8, 7.2, 2.3, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.strokeStyle = scarf1;
-      ctx.lineWidth = 3;
+      const bodyGrad = ctx.createLinearGradient(-10, -6, 9, 10);
+      bodyGrad.addColorStop(0, '#ffffff');
+      bodyGrad.addColorStop(0.6, '#f1f5f9');
+      bodyGrad.addColorStop(1, '#cbd5e1');
+      ctx.fillStyle = bodyGrad;
       ctx.beginPath();
-      ctx.moveTo(3, -3);
-      ctx.lineTo(8, 3);
+      ctx.moveTo(-10, 6);
+      ctx.bezierCurveTo(-13, -3, -4, -7.5, 5, -5.5);
+      ctx.bezierCurveTo(10, -4, 10.5, 4, 7.5, 9);
+      ctx.quadraticCurveTo(-1, 10.5, -10, 6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Sculpted folded hind haunch contour
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(-3.5, 4.5, 5.2, -1.1, 1.3);
       ctx.stroke();
 
+      // Delicate foreleg paw
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(6.5, 3.5);
+      ctx.lineTo(8, 10);
+      ctx.lineTo(9.8, 10.2);
+      ctx.stroke();
+
+      // Subtle cozy festive ribbon scarf
+      ctx.strokeStyle = scarf1;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(2.5, -3.5);
+      ctx.lineTo(8.5, 2.2);
+      ctx.stroke();
+
+      // Contoured hare head with tapered cheek & nose
       ctx.save();
-      ctx.translate(6, -6);
+      ctx.translate(6.5, -6);
       if (posture === 'howl') {
         ctx.rotate(-0.42);
       }
       ctx.fillStyle = '#f8fafc';
       ctx.beginPath();
-      ctx.arc(0, 0, 6.8, 0, Math.PI * 2);
+      ctx.ellipse(0.5, 0, 6.8, 5.4, -0.1, 0, Math.PI * 2);
       ctx.fill();
 
       const earWiggle =
         posture === 'tease'
-          ? Math.sin(c.phase * 8) * 0.35
-          : Math.sin(c.phase * 3) * 0.14;
-      ctx.save();
-      ctx.translate(-2, -5);
-      ctx.rotate(-0.2 + earWiggle);
-      ctx.fillStyle = '#f8fafc';
-      ctx.beginPath();
-      ctx.ellipse(0, -7, 2.7, 7.5, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#f9a8d4';
-      ctx.beginPath();
-      ctx.ellipse(0, -7, 1.3, 5, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+          ? Math.sin(c.phase * 8) * 0.32
+          : Math.sin(c.phase * 3) * 0.12;
 
+      // Far ear
       ctx.save();
-      ctx.translate(1, -5);
-      ctx.rotate(0.1 - earWiggle * 0.6);
+      ctx.translate(1, -4.5);
+      ctx.rotate(0.14 - earWiggle * 0.6);
       ctx.fillStyle = '#e2e8f0';
       ctx.beginPath();
-      ctx.ellipse(0, -6.5, 2.5, 7, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, -8, 2.3, 8.2, 0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
-
       ctx.fillStyle = '#1e293b';
       ctx.beginPath();
-      ctx.arc(2.5, -0.8, 1.35, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#fb7185';
-      ctx.beginPath();
-      ctx.arc(6.2, 0.8, 1.3, 0, Math.PI * 2);
+      ctx.ellipse(0, -14.8, 1.6, 2.2, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
+      // Near ear with authentic black arctic-hare ear tip & pink hollow
+      ctx.save();
+      ctx.translate(-2, -4.5);
+      ctx.rotate(-0.2 + earWiggle);
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(0, -8.5, 2.5, 8.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fbcfe8';
+      ctx.beginPath();
+      ctx.ellipse(0, -7.8, 1.15, 5.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.ellipse(0, -15.4, 1.7, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Expressive dark hare eye with catchlight
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.ellipse(2.6, -0.9, 1.5, 1.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(3.0, -1.3, 0.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Twitching pink nose & delicate curved whiskers
+      ctx.fillStyle = '#fb7185';
+      ctx.beginPath();
+      ctx.arc(6.8, 0.8, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.85)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(5.5, 1.2);
+      ctx.quadraticCurveTo(10, 0.2, 12.5, 1.5);
+      ctx.moveTo(5.5, 2.0);
+      ctx.quadraticCurveTo(9.5, 2.4, 12, 3.8);
+      ctx.stroke();
+
+      ctx.restore();
       ctx.restore();
     };
 
@@ -1661,55 +2025,121 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       ctx.translate(c.x, c.y);
 
       const flying = Math.hypot(c.vx, c.vy) > 16;
-      const wingFlap = flying ? Math.sin(c.phase * 10) * 10 : 0;
+      const wingFlap = flying ? Math.sin(c.phase * 10) * 11 : 0;
 
-      ctx.fillStyle = '#cbd5e1';
-      ctx.beginPath();
-      ctx.ellipse(-11, -1 + wingFlap * 0.35, 8, 4.5, flying ? -0.4 + wingFlap * 0.04 : 0.7, 0, Math.PI * 2);
-      ctx.ellipse(11, -1 + wingFlap * 0.35, 8, 4.5, flying ? 0.4 - wingFlap * 0.04 : -0.7, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#f1f5f9';
-      ctx.beginPath();
-      ctx.ellipse(0, 0, 11, 13, 0, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = '#94a3b8';
-      for (let i = -1; i <= 1; i++) {
+      // Sculpted layered primary flight wings
+      [-1, 1].forEach((side) => {
+        ctx.save();
+        ctx.scale(side, 1);
+        ctx.fillStyle = '#e2e8f0';
         ctx.beginPath();
-        ctx.arc(i * 4, 5, 1.1, 0, Math.PI * 2);
+        if (flying) {
+          ctx.moveTo(5, -2);
+          ctx.bezierCurveTo(14, -14 + wingFlap, 24, -10 + wingFlap * 0.8, 25, -2 + wingFlap * 0.5);
+          ctx.bezierCurveTo(19, 3 + wingFlap * 0.3, 12, 4, 5, 4);
+        } else {
+          ctx.moveTo(6, -3);
+          ctx.bezierCurveTo(13, -1, 13, 8, 7, 11);
+          ctx.quadraticCurveTo(4, 7, 5, -3);
+        }
+        ctx.closePath();
         ctx.fill();
+        // Dark snowy-owl barring flecks on wings
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        if (flying) {
+          ctx.moveTo(12, -4 + wingFlap * 0.4);
+          ctx.lineTo(17, -3 + wingFlap * 0.55);
+          ctx.moveTo(14, 0 + wingFlap * 0.3);
+          ctx.lineTo(20, 0 + wingFlap * 0.45);
+        } else {
+          ctx.moveTo(8, 2);
+          ctx.lineTo(11, 3);
+          ctx.moveTo(8, 6);
+          ctx.lineTo(10.5, 7);
+        }
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      // Feathered teardrop owl body
+      const owlGrad = ctx.createRadialGradient(-2, -4, 2, 0, 1, 15);
+      owlGrad.addColorStop(0, '#ffffff');
+      owlGrad.addColorStop(0.7, '#f1f5f9');
+      owlGrad.addColorStop(1, '#cbd5e1');
+      ctx.fillStyle = owlGrad;
+      ctx.beginPath();
+      ctx.moveTo(0, -13.5);
+      ctx.bezierCurveTo(9, -13.5, 11.5, -2, 8.5, 9);
+      ctx.quadraticCurveTo(0, 15, -8.5, 9);
+      ctx.bezierCurveTo(-11.5, -2, -9, -13.5, 0, -13.5);
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle slate chest barring flecks
+      ctx.fillStyle = '#64748b';
+      for (let row = 0; row < 2; row++) {
+        for (let col = -1; col <= 1; col++) {
+          ctx.beginPath();
+          ctx.ellipse(col * 3.8 + (row % 2) * 1.6, 3.5 + row * 3.6, 1.3, 0.7, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
 
-      ctx.strokeStyle = scarf1;
-      ctx.lineWidth = 3;
+      // Feathered raptor talons peeking beneath
+      ctx.fillStyle = '#334155';
       ctx.beginPath();
-      ctx.moveTo(-7, -3);
-      ctx.quadraticCurveTo(0, 0, 7, -3);
+      ctx.arc(-3.5, 12.2, 1.2, 0, Math.PI * 2);
+      ctx.arc(3.5, 12.2, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle festive ribbon neck accent
+      ctx.strokeStyle = scarf1;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(-6.8, -2.5);
+      ctx.quadraticCurveTo(0, 0.2, 6.8, -2.5);
       ctx.stroke();
 
+      // Rounded heart-shaped snowy owl facial disc
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
-      ctx.arc(-4.2, -6.5, 4.2, 0, Math.PI * 2);
-      ctx.arc(4.2, -6.5, 4.2, 0, Math.PI * 2);
+      ctx.ellipse(-3.8, -6.5, 4.6, 4.2, -0.1, 0, Math.PI * 2);
+      ctx.ellipse(3.8, -6.5, 4.6, 4.2, 0.1, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#f59e0b';
+      // Feathery brow ridge
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.arc(-4, -6.5, 2.3, 0, Math.PI * 2);
-      ctx.arc(4, -6.5, 2.3, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#0f172a';
-      ctx.beginPath();
-      ctx.arc(-4, -6.5, 1.2, 0, Math.PI * 2);
-      ctx.arc(4, -6.5, 1.2, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(-7.2, -9.2);
+      ctx.quadraticCurveTo(-3.5, -10.5, 0, -8.2);
+      ctx.quadraticCurveTo(3.5, -10.5, 7.2, -9.2);
+      ctx.stroke();
 
-      ctx.fillStyle = '#fb923c';
+      // Piercing golden-amber owl eyes
+      [-3.8, 3.8].forEach((ex) => {
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(ex, -6.6, 2.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(ex, -6.6, 1.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ex + 0.5, -7.1, 0.45, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Hooked dark raptor beak
+      ctx.fillStyle = '#1e293b';
       ctx.beginPath();
-      ctx.moveTo(-2, -4.5);
-      ctx.lineTo(2, -4.5);
-      ctx.lineTo(0, -1.8);
+      ctx.moveTo(-1.8, -5.2);
+      ctx.lineTo(1.8, -5.2);
+      ctx.lineTo(0, -1.5);
       ctx.closePath();
       ctx.fill();
 
@@ -2102,91 +2532,113 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       ctx.translate(x, y);
       ctx.scale(facing, 1);
 
-      const flap = isFlying ? Math.sin(wingPhase) * 12 : 0;
-      const cawOpen = beakOpen ? 0.38 : 0;
+      const flap = isFlying ? Math.sin(wingPhase) * 13 : 0;
+      const cawOpen = beakOpen ? 0.42 : 0;
 
-      // Tail feathers
-      ctx.fillStyle = '#0f172a';
+      // Graduated black tail fan
+      ctx.fillStyle = '#020617';
       ctx.beginPath();
-      ctx.moveTo(-9, 2);
-      ctx.lineTo(-22, 7);
-      ctx.lineTo(-19, 1);
+      ctx.moveTo(-8, 1);
+      ctx.lineTo(-24, 7.5);
+      ctx.lineTo(-22.5, 3);
+      ctx.lineTo(-23, -1);
       ctx.closePath();
       ctx.fill();
 
-      // Perch feet when landed
+      // Scaled crow legs & talons clutching spruce bough
       if (!isFlying) {
         ctx.strokeStyle = '#334155';
-        ctx.lineWidth = 2;
+        ctx.lineWidth = 1.8;
         ctx.beginPath();
-        ctx.moveTo(-2, 7);
+        ctx.moveTo(-2, 6);
         ctx.lineTo(-3, 14);
-        ctx.moveTo(3, 7);
+        ctx.moveTo(3, 6);
         ctx.lineTo(2, 14);
         ctx.stroke();
       }
 
-      // Sleek crow body
-      ctx.fillStyle = '#1e293b';
+      // Realistic hooded crow plumage: slate-ash mantle + deep glossy indigo-black body
+      const crowGrad = ctx.createLinearGradient(-10, -6, 8, 8);
+      crowGrad.addColorStop(0, '#475569');
+      crowGrad.addColorStop(0.55, '#1e293b');
+      crowGrad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = crowGrad;
       ctx.beginPath();
-      ctx.ellipse(0, 1, 12, 7.5, -0.2, 0, Math.PI * 2);
+      ctx.moveTo(-11, 2);
+      ctx.bezierCurveTo(-9, -6.5, 2, -7.5, 9, -2);
+      ctx.bezierCurveTo(10, 4.5, 1, 8.5, -11, 4);
+      ctx.closePath();
       ctx.fill();
 
-      // Wing (animated flap when flying, glossy slate fold when perched)
-      ctx.fillStyle = '#334155';
+      // Layered fanned primary wing feathers
+      ctx.fillStyle = '#0f172a';
       ctx.beginPath();
       if (isFlying) {
         ctx.moveTo(-4, -1);
-        ctx.quadraticCurveTo(-8, -16 + flap, 7, -10 + flap * 0.7);
-        ctx.lineTo(4, 2);
+        ctx.bezierCurveTo(-11, -17 + flap, 1, -16 + flap * 0.8, 9, -10 + flap * 0.6);
+        ctx.lineTo(5, 2);
       } else {
-        ctx.ellipse(-2, 1, 9, 4.5, -0.22, 0, Math.PI * 2);
+        ctx.moveTo(-10, 2);
+        ctx.bezierCurveTo(-4, -4, 6, -3, 7, 3);
+        ctx.quadraticCurveTo(-2, 6, -10, 2);
       }
       ctx.closePath();
       ctx.fill();
 
-      // Head
+      // Glossy iridescent feather highlight
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (isFlying) {
+        ctx.moveTo(-2, -6 + flap * 0.5);
+        ctx.lineTo(6, -8 + flap * 0.6);
+      } else {
+        ctx.moveTo(-6, 1.5);
+        ctx.lineTo(3, 1.5);
+      }
+      ctx.stroke();
+
+      // Contoured crow head & heavy curved corvid beak
       ctx.save();
       ctx.translate(9, -6);
       if (beakOpen) {
-        ctx.rotate(-0.22);
+        ctx.rotate(-0.24);
       }
 
       ctx.fillStyle = '#0f172a';
       ctx.beginPath();
-      ctx.arc(0, 0, 6.2, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 6.2, 5.2, -0.1, 0, Math.PI * 2);
       ctx.fill();
 
-      // Upper & lower beak (opens on caw!)
-      ctx.fillStyle = '#475569';
-      ctx.beginPath();
-      ctx.moveTo(4, -2.5);
-      ctx.lineTo(14.5, -1 - cawOpen * 4);
-      ctx.lineTo(4, 0.3);
-      ctx.closePath();
-      ctx.fill();
-
+      // Curved upper & lower beak
       ctx.fillStyle = '#334155';
       ctx.beginPath();
-      ctx.moveTo(4, 0.3);
-      ctx.lineTo(13.5, 1.2 + cawOpen * 5);
-      ctx.lineTo(4, 2.2);
+      ctx.moveTo(4, -2.8);
+      ctx.quadraticCurveTo(10.5, -2.6 - cawOpen * 2, 15.2, -0.5 - cawOpen * 4);
+      ctx.lineTo(4, 0.4);
       ctx.closePath();
       ctx.fill();
 
-      // Watchful eye
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.moveTo(4, 0.4);
+      ctx.lineTo(14.0, 1.4 + cawOpen * 5);
+      ctx.lineTo(4, 2.3);
+      ctx.closePath();
+      ctx.fill();
+
+      // Watchful eye with bright sky catchlight
       ctx.fillStyle = '#f8fafc';
       ctx.beginPath();
       ctx.arc(2.5, -1.6, 1.35, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#020617';
       ctx.beginPath();
-      ctx.arc(2.8, -1.6, 0.7, 0, Math.PI * 2);
+      ctx.arc(2.8, -1.6, 0.75, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cheese wedge held in beak until Crow caws
       if (hasCheese) {
-        drawCheese(14, 0.5, 0.12, 0.95);
+        drawCheese(14, 0.6, 0.12, 0.95);
       }
 
       ctx.restore();
@@ -2210,9 +2662,15 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
     const drawSnowman = (sm: SnowmanState, x: number, groundY: number, scarf1: string, scarf2: string) => {
       ctx.save();
-      const dir = sm.side === 'left' ? 1 : -1;
-      const bob = Math.sin(sm.bobPhase) * 1.5;
+      const dir = sm.shoveling || sm.returningHome
+        ? sm.shovelDir
+        : sm.side === 'left'
+        ? 1
+        : -1;
+      const bob = Math.sin(sm.bobPhase * (sm.shoveling || sm.returningHome ? 2.2 : 1)) * 1.8;
+      const lean = sm.shoveling ? dir * Math.sin(sm.shovelPhase) * 0.09 : 0;
       ctx.translate(x, groundY + bob);
+      ctx.rotate(lean);
 
       ctx.fillStyle = 'rgba(0,0,0,0.28)';
       ctx.beginPath();
@@ -2234,33 +2692,105 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
       ctx.fillStyle = '#1e293b';
       ctx.beginPath();
-      ctx.arc(0, -33, 1.8, 0, Math.PI * 2);
-      ctx.arc(0, -26, 1.8, 0, Math.PI * 2);
+      ctx.arc(dir * 3, -33, 1.8, 0, Math.PI * 2);
+      ctx.arc(dir * 3, -26, 1.8, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.strokeStyle = '#5c4033';
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(-dir * 13, -31);
-      ctx.lineTo(-dir * 25, -24);
-      ctx.stroke();
-
-      ctx.save();
-      ctx.translate(dir * 13, -31);
-      const throwAngle = sm.throwing ? -1.4 + sm.windup * 1.8 : 0.25;
-      ctx.rotate(dir * throwAngle);
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(dir * 16, -6);
-      ctx.stroke();
-      if (sm.throwing && sm.windup < 0.85) {
-        ctx.fillStyle = '#ffffff';
+      if (!sm.shoveling) {
         ctx.beginPath();
-        ctx.arc(dir * 17, -6, 5.5, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(-dir * 13, -31);
+        ctx.lineTo(-dir * 25, -24);
+        ctx.stroke();
       }
-      ctx.restore();
+
+      if (sm.shoveling) {
+        // Snow shovel gripped with both arms and actively scooping!
+        const scoop = Math.sin(sm.shovelPhase);
+        const lift = Math.max(0, scoop) * 14;
+        const thrust = Math.cos(sm.shovelPhase) * 6;
+        const gripX = -dir * 4 + thrust * dir * 0.4;
+        const gripY = -28 - lift * 0.35;
+        const frontHandX = dir * 13 + thrust * dir * 0.8;
+        const frontHandY = -21 - lift * 0.55;
+        const bladeX = dir * 32 + thrust * dir;
+        const bladeY = 6 - lift * 1.15;
+
+        // Back twig arm to shovel D-grip
+        ctx.beginPath();
+        ctx.moveTo(-dir * 11, -32);
+        ctx.lineTo(gripX, gripY);
+        ctx.stroke();
+
+        // Long wooden shovel shaft
+        ctx.strokeStyle = '#b45309';
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.moveTo(gripX - dir * 5, gripY - 6);
+        ctx.lineTo(bladeX, bladeY);
+        ctx.stroke();
+
+        // Red winter D-handle
+        ctx.strokeStyle = '#dc2626';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(gripX - dir * 5, gripY - 7, 3.6, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Shovel scoop blade (curved snow-pusher metal blade with bright rim)
+        ctx.save();
+        ctx.translate(bladeX, bladeY);
+        ctx.rotate(dir * (0.28 - scoop * 0.32));
+        const bladeGrad = ctx.createLinearGradient(-8, -8, 12, 8);
+        bladeGrad.addColorStop(0, '#cbd5e1');
+        bladeGrad.addColorStop(1, '#64748b');
+        ctx.fillStyle = bladeGrad;
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(dir * 14, -7);
+        ctx.quadraticCurveTo(dir * 16, 4, dir * 12, 9);
+        ctx.lineTo(0, 7);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#334155';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // Scoop of snow sitting on the blade during lift
+        if (scoop > -0.25) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.ellipse(dir * 7, -4, 7.5, 4.8, 0, Math.PI, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Front twig arm gripping lower shaft
+        ctx.strokeStyle = '#5c4033';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(dir * 12, -31);
+        ctx.lineTo(frontHandX, frontHandY);
+        ctx.stroke();
+      } else {
+        ctx.save();
+        ctx.translate(dir * 13, -31);
+        const throwAngle = sm.throwing ? -1.4 + sm.windup * 1.8 : 0.25;
+        ctx.rotate(dir * throwAngle);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(dir * 16, -6);
+        ctx.stroke();
+        if (sm.throwing && sm.windup < 0.85) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(dir * 17, -6, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
 
       ctx.strokeStyle = scarf1;
       ctx.lineWidth = 4.5;
@@ -2271,8 +2801,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       ctx.strokeStyle = scarf2;
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(dir * 6, -42);
-      ctx.lineTo(dir * 10, -29);
+      ctx.moveTo(-dir * 6, -42);
+      ctx.lineTo(-dir * 10, -29);
       ctx.stroke();
 
       ctx.fillStyle = gradBot;
@@ -2282,15 +2812,15 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
       ctx.fillStyle = '#0f172a';
       ctx.beginPath();
-      ctx.arc(-3.8, -55, 1.5, 0, Math.PI * 2);
-      ctx.arc(3.8, -55, 1.5, 0, Math.PI * 2);
+      ctx.arc(dir * 2.5 - 3.2, -55, 1.5, 0, Math.PI * 2);
+      ctx.arc(dir * 2.5 + 3.2, -55, 1.5, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.fillStyle = '#f97316';
       ctx.beginPath();
-      ctx.moveTo(0, -53);
-      ctx.lineTo(dir * 11, -51);
-      ctx.lineTo(0, -49.5);
+      ctx.moveTo(dir * 3, -53);
+      ctx.lineTo(dir * 14, -51);
+      ctx.lineTo(dir * 3, -49.5);
       ctx.closePath();
       ctx.fill();
 
@@ -2414,22 +2944,251 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         s.cursor.vy *= 0.72;
       }
 
-      // 1. Draw Uneven Wind-Sculpted Snowdrifts on Desktop Icons, Window Titlebars & Taskbar
+      // 1. Grow & relax uneven wind-sculpted snowdrifts (fast-growing up to 100% desktop coverage!)
       if (st.snowCapsOnIcons) {
-        s.surfaces.forEach((surf) => {
+        if (st.snowDensity >= 8) {
+          const blizzardFactor = (0.35 + st.snowDensity / 34) * dt * motionMult;
+          const tb = s.surfaces.get('taskbar');
+          if (tb) {
+            const waves = 14;
+            for (let k = 0; k < waves; k++) {
+              const hitX = Math.random() * w;
+              const waveMod = 0.72 + 0.52 * Math.sin(hitX * 0.015 + frameAcc * 0.35 + liveWind);
+              depositSnowOntoSurface(tb, hitX, blizzardFactor * 4.2 * waveMod, liveWind);
+            }
+          }
+          s.surfaces.forEach((surf, id) => {
+            if (id !== 'taskbar' && Math.random() < 0.78) {
+              depositSnowOntoSurface(
+                surf,
+                surf.x + Math.random() * surf.width,
+                blizzardFactor * 2.8,
+                liveWind
+              );
+            }
+          });
+        }
+        s.surfaces.forEach((surf, surfId) => {
           relaxSnowDrifts(surf, liveWind, dt);
-          drawSnowSurfaceDrift(surf, currentTheme.snowColor);
+          if (surfId !== 'taskbar') {
+            drawSnowSurfaceDrift(surf, currentTheme.snowColor);
+          }
         });
       }
 
-      // 2. Update & Draw Natural Turbulent Snowflakes (and settle onto surfaces!)
+      // 2. Render Snowmen & Spruce Tree before main desktop snowpack so idle snowmen/tree can be dusted
+      const fable = s.fable;
+      fable.treeX = Math.max(245, Math.min(w - 165, w * 0.74));
+      const tbSurf = s.surfaces.get('taskbar');
+      let avgTaskbarSnow = 0;
+      let maxDriftHeight = 0;
+      let peakX = w * 0.5;
+      if (tbSurf && tbSurf.bins.length > 0) {
+        let sum = 0;
+        for (let i = 0; i < tbSurf.bins.length; i++) {
+          const val = tbSurf.bins[i];
+          sum += val;
+          if (val > maxDriftHeight) {
+            maxDriftHeight = val;
+            peakX = tbSurf.x + (i + 0.5) * tbSurf.binSize;
+          }
+        }
+        avgTaskbarSnow = sum / tbSurf.bins.length;
+      }
+
+      const showSpruce =
+        st.crittersEnabled &&
+        (st.activeCritters.fox || st.activeCritters.wolf || st.activeCritters.bunny);
+      if (showSpruce) {
+        drawFairyTree(fable.treeX, taskbarTop, currentTheme.snowColor, frameAcc);
+      }
+
+      const midScreenHeight = taskbarTop * 0.48;
+      const visibleSnowmen = st.snowmenEnabled
+        ? st.monitorLayout === 'single'
+          ? [s.snowmen[1]]
+          : s.snowmen
+        : [];
+
+      if (st.snowmenEnabled) {
+        visibleSnowmen.forEach((sm) => {
+          const homeX = sm.side === 'left' ? 46 : w - 46;
+          if (sm.bubbleTimer > 0) {
+            sm.bubbleTimer = Math.max(0, sm.bubbleTimer - dt);
+          }
+
+          // Start shoveling automatically when drifts reach mid-screen!
+          if (st.snowCapsOnIcons && !sm.shoveling && maxDriftHeight >= midScreenHeight) {
+            sm.shoveling = true;
+            sm.returningHome = false;
+            sm.throwing = false;
+            sm.windup = 0;
+            sm.bubbleText = 'Ух, намело! Чищу!';
+            sm.bubbleTimer = 2.4;
+          }
+
+          if (sm.shoveling) {
+            if (!st.snowCapsOnIcons || (maxDriftHeight < 22 && avgTaskbarSnow < 14)) {
+              sm.shoveling = false;
+              sm.returningHome = true;
+              sm.bubbleText = 'Готово!';
+              sm.bubbleTimer = 1.6;
+            } else if (tbSurf) {
+              // Pick the tallest snowdrift nearest to this snowman's zone (or global peak)
+              let targetX = peakX;
+              let bestScore = -1;
+              for (let i = 0; i < tbSurf.bins.length; i += 2) {
+                const bh = tbSurf.bins[i];
+                if (bh < 20) continue;
+                const bx = tbSurf.x + (i + 0.5) * tbSurf.binSize;
+                const distPenalty = Math.abs(bx - sm.x) * 0.08;
+                const score = bh - distPenalty;
+                if (score > bestScore) {
+                  bestScore = score;
+                  targetX = bx;
+                }
+              }
+
+              const dx = targetX - sm.x;
+              if (Math.abs(dx) > 6) {
+                sm.shovelDir = Math.sign(dx);
+                sm.x += sm.shovelDir * Math.min(Math.abs(dx), 108 * dt);
+              }
+              sm.x = Math.max(36, Math.min(w - 36, sm.x));
+              sm.shovelPhase += dt * 7.4;
+
+              // Carve a wide path ahead of the shovel blade!
+              const scoopX = Math.max(0, Math.min(w, sm.x + sm.shovelDir * 24));
+              const scoopRadius = 56;
+              let clearedAny = false;
+              let peakRemovedY = groundY;
+              for (let i = 0; i < tbSurf.bins.length; i++) {
+                const bx = tbSurf.x + (i + 0.5) * tbSurf.binSize;
+                const dist = Math.abs(bx - scoopX);
+                if (dist < scoopRadius && tbSurf.bins[i] > 6) {
+                  const falloff = 1 - dist / scoopRadius;
+                  const carve = Math.min(tbSurf.bins[i] - 5, 310 * dt * (0.45 + falloff * 0.85));
+                  if (carve > 0) {
+                    peakRemovedY = Math.min(peakRemovedY, tbSurf.y - tbSurf.bins[i] * 0.45);
+                    tbSurf.bins[i] -= carve;
+                    clearedAny = true;
+                  }
+                }
+              }
+
+              // Also lightly brush buried icons/windows near the snowman
+              s.surfaces.forEach((surf, sid) => {
+                if (sid === 'taskbar') return;
+                if (sm.x >= surf.x - 65 && sm.x <= surf.x + surf.width + 65) {
+                  for (let b = 0; b < surf.bins.length; b++) {
+                    surf.bins[b] *= Math.max(0, 1 - dt * 1.35);
+                  }
+                }
+              });
+
+              const heave = Math.sin(sm.shovelPhase);
+              if (clearedAny && heave > 0.72 && Math.random() < 0.65) {
+                spawnSnowBurst(
+                  scoopX,
+                  Math.max(42, Math.min(groundY - 6, peakRemovedY)),
+                  4,
+                  currentTheme.snowColor,
+                  sm.shovelDir * 115,
+                  -135
+                );
+                const nowMs = performance.now();
+                if (nowMs - s.lastBrushSoundAt > 260) {
+                  s.lastBrushSoundAt = nowMs;
+                  festiveAudio.playSnowBrush();
+                }
+              }
+            }
+          } else if (sm.returningHome) {
+            const dx = homeX - sm.x;
+            if (Math.abs(dx) <= 4) {
+              sm.x = homeX;
+              sm.returningHome = false;
+              sm.shovelDir = sm.side === 'left' ? 1 : -1;
+            } else {
+              sm.shovelDir = Math.sign(dx);
+              sm.x += Math.sign(dx) * 115 * dt;
+            }
+          } else {
+            sm.x = homeX;
+            sm.shovelDir = sm.side === 'left' ? 1 : -1;
+          }
+        });
+
+        const anyoneShoveling = visibleSnowmen.some((sm) => sm.shoveling);
+        if (st.snowballsEnabled && !anyoneShoveling) {
+          const freqSeconds =
+            st.snowballFrequency === 'rare'
+              ? 10.5
+              : st.snowballFrequency === 'normal'
+              ? 6.2
+              : 3.1;
+          s.snowballTimer -= dt;
+          if (s.snowballTimer <= 0) {
+            s.snowballTimer = freqSeconds * (0.75 + Math.random() * 0.5);
+            const chosen = visibleSnowmen[Math.floor(Math.random() * visibleSnowmen.length)];
+            chosen.throwing = true;
+            chosen.windup = 0.01;
+          }
+        }
+
+        visibleSnowmen.forEach((sm) => {
+          sm.bobPhase += dt * 1.8;
+          if (sm.throwing && st.snowballsEnabled && !sm.shoveling) {
+            sm.windup += dt * 2.1;
+            if (sm.windup >= 1) {
+              sm.throwing = false;
+              sm.windup = 0;
+              launchSnowballFrom(sm, w, h);
+            }
+          }
+          // Idle snowmen stand behind rising drifts; active shoveling snowmen render right after snowpack so they're clearly seen digging!
+          if (!sm.shoveling && !sm.returningHome) {
+            drawSnowman(
+              sm,
+              sm.x,
+              groundY,
+              currentTheme.scarfPrimary,
+              currentTheme.scarfSecondary
+            );
+          }
+        });
+      }
+
+      // Draw massive wind-sculpted desktop snowdrifts over icons, window, tree & idle snowmen
+      if (st.snowCapsOnIcons && tbSurf) {
+        drawSnowSurfaceDrift(tbSurf, currentTheme.snowColor);
+      }
+
+      // Render active snow-clearing snowmen with shovel in foreground over carved snow wall
+      if (st.snowmenEnabled) {
+        visibleSnowmen.forEach((sm) => {
+          if (sm.shoveling || sm.returningHome) {
+            drawSnowman(
+              sm,
+              sm.x,
+              groundY,
+              currentTheme.scarfPrimary,
+              currentTheme.scarfSecondary
+            );
+          }
+          if (sm.bubbleTimer > 0 && sm.bubbleText) {
+            drawSpeechBubble(sm.x, groundY - 82, sm.bubbleText, sm.bubbleTimer);
+          }
+        });
+      }
+
+      // 3. Update & Draw Natural Turbulent Snowflakes (settle onto live rising snow crests!)
       syncFlakeCount(st.snowDensity, w, h);
       for (let i = 0; i < s.flakes.length; i++) {
         const f = s.flakes[i];
         f.phase += dt * f.wobbleFreq;
         f.tilt += f.spin * dt;
 
-        // Multi-harmonic organic flutter + wind gusts
         const flutter =
           Math.sin(f.phase) * 16 * f.z + Math.cos(f.phase * 0.65) * 8 * f.z;
         const windDrift = liveWind * (58 * f.z + 12);
@@ -2450,14 +3209,22 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         f.x += (f.vx + flutter + windDrift) * dt * motionMult;
         f.y += f.vy * dt * motionMult;
 
-        // Check if flake lands on any element snowdrift surface
         let settled = false;
-        if (st.snowCapsOnIcons && f.z > 0.36) {
-          s.surfaces.forEach((surf) => {
+        if (st.snowCapsOnIcons && f.z > 0.25) {
+          s.surfaces.forEach((surf, surfId) => {
             if (settled) return;
             if (f.x >= surf.x && f.x <= surf.x + surf.width) {
-              if (prevY <= surf.y + 3 && f.y >= surf.y - 2) {
-                depositSnowOntoSurface(surf, f.x, 0.32 + f.r * 0.14, liveWind);
+              const bin = Math.min(
+                surf.bins.length - 1,
+                Math.max(0, Math.floor((f.x - surf.x) / surf.binSize))
+              );
+              const crestY = surf.y - surf.bins[bin];
+              const hitCondition =
+                surfId === 'taskbar'
+                  ? f.y >= crestY - 2 && surf.bins[bin] < surf.maxHeight - 1
+                  : prevY <= crestY + 4 && f.y >= crestY - 2;
+              if (hitCondition) {
+                depositSnowOntoSurface(surf, f.x, 2.35 + f.r * 1.15, liveWind);
                 settled = true;
               }
             }
@@ -2565,15 +3332,22 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         ctx.restore();
       }
 
-      // 5. Interactive Critters (+ Autonomous Chase & "Crow and Fox" Fable outside lower zone)
+      // 5. Interactive Critters (riding atop rising snowdrifts!)
       if (st.crittersEnabled) {
+        const surfaceYAt = (xPos: number) =>
+          st.snowCapsOnIcons
+            ? Math.max(46, groundY - Math.max(0, getDriftHeightAt('taskbar', xPos) - 8) * 0.92)
+            : groundY;
+        const foxGroundY = surfaceYAt(s.fox.x);
+        const wolfGroundY = surfaceYAt(s.wolf.x);
+        const bunnyGroundY = surfaceYAt(s.bunny.x);
+
         s.cursor.idleTime += dt;
         const play = st.critterPlayfulness;
-        const mouseInCritterZone = s.cursor.inside && s.cursor.y >= taskbarTop - 175;
+        const mouseInCritterZone =
+          s.cursor.inside && s.cursor.y >= Math.min(taskbarTop, surfaceYAt(s.cursor.x)) - 175;
         const cursorActive = mouseInCritterZone && s.cursor.idleTime < 7.5 && play > 0.1;
 
-        const fable = s.fable;
-        fable.treeX = Math.max(245, Math.min(w - 165, w * 0.74));
         const perchX = fable.treeX - 24;
         const perchY = taskbarTop - 129;
         const sitX = fable.treeX - 42;
@@ -2581,19 +3355,14 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           fable.bubbleTimer = Math.max(0, fable.bubbleTimer - dt);
         }
 
-        // Render snowy winter spruce tree with red star whenever critters roam below
-        const showSpruce =
-          st.activeCritters.fox || st.activeCritters.wolf || st.activeCritters.bunny;
-        if (showSpruce) {
-          drawFairyTree(fable.treeX, taskbarTop, currentTheme.snowColor, frameAcc);
-        }
-        if (!st.activeCritters.fox) {
+        const treeAccessible = !st.snowCapsOnIcons || avgTaskbarSnow < 145;
+        if (!st.activeCritters.fox || !treeAccessible) {
           fable.phase = 'IDLE';
           fable.foxSitting = false;
           fable.foxLookingUp = false;
         }
 
-        // Update Fox & Crow Fable when Fox is active
+        // Update Fox & Crow Fable when Fox is active and tree is not buried in deep drifts
         if (st.activeCritters.fox) {
           if (cursorActive) {
             fable.foxSitting = false;
@@ -2608,7 +3377,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           if (fable.phase === 'IDLE') {
             fable.foxSitting = false;
             fable.foxLookingUp = false;
-            if (!cursorActive) {
+            if (!cursorActive && treeAccessible) {
               fable.cooldown -= dt;
               if (fable.cooldown <= 0) {
                 fable.phase = 'CROW_ARRIVING';
@@ -2671,7 +3440,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             const catchX = s.fox.x + s.fox.facing * 15;
             fable.cheeseX += (catchX - fable.cheeseX) * Math.min(1, dt * 4.5);
 
-            if (fable.cheeseY >= groundY - 46 && s.fox.onGround && fable.timer < 1.2) {
+            if (fable.cheeseY >= foxGroundY - 46 && s.fox.onGround && fable.timer < 1.2) {
               s.fox.vy = -105;
               s.fox.onGround = false;
             }
@@ -2765,7 +3534,6 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                 fable.phase === 'CHEESE_FALLING';
             }
           } else {
-            // Trotting & sniffing around looking for cheese outside lower zone
             fox.curled = false;
             fable.foxSitting = false;
             fable.foxLookingUp = false;
@@ -2784,21 +3552,21 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           if (!fox.onGround) {
             fox.vy += 640 * dt;
             fox.y += fox.vy * dt;
-            if (fox.y >= groundY) {
-              fox.y = groundY;
+            if (fox.y >= foxGroundY) {
+              fox.y = foxGroundY;
               fox.vy = 0;
               fox.onGround = true;
-              spawnSnowBurst(fox.x, groundY + 10, 4);
+              spawnSnowBurst(fox.x, foxGroundY + 10, 4);
             }
           } else {
-            fox.y = groundY;
+            fox.y += (foxGroundY - fox.y) * Math.min(1, dt * 12);
           }
           fox.phase += dt * (2.5 + Math.abs(fox.vx) * 0.05);
           drawFox(
             fox,
             currentTheme.scarfPrimary,
             currentTheme.scarfSecondary,
-            groundY,
+            foxGroundY,
             fable.foxSitting,
             fable.foxLookingUp
           );
@@ -2825,13 +3593,6 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         if (wb.bubbleBunnyTimer > 0) wb.bubbleBunnyTimer = Math.max(0, wb.bubbleBunnyTimer - dt);
         if (wb.guardBubbleTimer > 0) wb.guardBubbleTimer = Math.max(0, wb.guardBubbleTimer - dt);
 
-        const tbSurf = s.surfaces.get('taskbar');
-        let avgTaskbarSnow = 0;
-        if (tbSurf && tbSurf.bins.length > 0) {
-          let sum = 0;
-          for (let i = 0; i < tbSurf.bins.length; i++) sum += tbSurf.bins[i];
-          avgTaskbarSnow = sum / tbSurf.bins.length;
-        }
         const plentyOfSnow = st.snowCapsOnIcons && (avgTaskbarSnow >= 2.2 || st.snowDensity >= 75);
 
         const resetWBSceneTo = (nextMode: WBSceneMode) => {
@@ -2883,15 +3644,16 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             wb.toyBallVy += 480 * dt;
             wb.toyBallX += wb.toyBallVx * dt;
             wb.toyBallY += wb.toyBallVy * dt;
-            if (wb.toyBallY >= groundY + 4) {
-              wb.toyBallY = groundY + 4;
+            const ballGround = surfaceYAt(wb.toyBallX);
+            if (wb.toyBallY >= ballGround + 4) {
+              wb.toyBallY = ballGround + 4;
               const goingToWolf = wb.toyBallVx > 0;
               wb.toyBallTarget = goingToWolf ? 'bunny' : 'wolf';
               const destX = goingToWolf ? s.bunny.x : s.wolf.x;
               const flightT = 0.72;
               wb.toyBallVx = (destX - wb.toyBallX) / flightT;
               wb.toyBallVy = -200;
-              spawnSnowBurst(wb.toyBallX, groundY + 6, 5, '#e0f2fe');
+              spawnSnowBurst(wb.toyBallX, ballGround + 6, 5, '#e0f2fe');
             }
           }
 
@@ -2946,7 +3708,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             for (let attempt = 0; attempt < cycle.length; attempt++) {
               const cand = cycle[(wb.queueIndex + attempt) % cycle.length];
               if (cand === 'burrow_snow' && !plentyOfSnow) continue;
-              if (cand === 'tree_scare' && fable.phase !== 'IDLE') continue;
+              if (cand === 'tree_scare' && (fable.phase !== 'IDLE' || !treeAccessible)) continue;
               picked = cand;
               wb.queueIndex = (wb.queueIndex + attempt + 1) % cycle.length;
               break;
@@ -3030,14 +3792,14 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   if (wolf.onGround) {
                     wb.wolfPosture = 'burrowed';
                     wolf.vx = 0;
-                    if (Math.random() < 0.09) spawnSnowBurst(wolf.x, groundY + 4, 2, currentTheme.snowColor);
+                    if (Math.random() < 0.09) spawnSnowBurst(wolf.x, wolfGroundY + 4, 2, currentTheme.snowColor);
                     if (wb.subTimer > 3.2) {
                       wb.subPhase = 2;
                       wb.subTimer = 0;
                       wb.wolfPosture = 'normal';
                       wolf.vy = -215;
                       wolf.onGround = false;
-                      spawnSnowBurst(wolf.x, groundY + 8, 18, currentTheme.snowColor);
+                      spawnSnowBurst(wolf.x, wolfGroundY + 8, 18, currentTheme.snowColor);
                       wb.bubbleWolf = 'Фр-р!';
                       wb.bubbleWolfTimer = 1.1;
                     }
@@ -3070,7 +3832,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
               if (wb.climber === 'wolf') {
                 if (wb.subPhase === 0) {
                   const toBase = treeJumpX + 24 - wolf.x;
-                  if (Math.abs(toBase) > 12 && wolf.y >= groundY - 2) {
+                  if (Math.abs(toBase) > 12 && wolf.y >= wolfGroundY - 2) {
                     wb.wolfPosture = 'normal';
                     wolf.vx = Math.sign(toBase) * 145;
                     wolf.facing = Math.sign(toBase);
@@ -3113,7 +3875,6 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   wb.wolfPosture = 'normal';
                 }
               } else {
-                // Wolf watches from below while Bunny climbs the spruce
                 const watchX = fable.treeX - 58;
                 const dWatch = watchX - wolf.x;
                 wb.wolfPosture = Math.abs(dWatch) > 12 ? 'normal' : 'howl';
@@ -3151,7 +3912,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   wolf.vx = 0;
                   if (!wb.audioTriggered) {
                     wb.audioTriggered = true;
-                    spawnSnowBurst(wolf.x + wolf.facing * 14, groundY + 10, 12, currentTheme.snowColor);
+                    spawnSnowBurst(wolf.x + wolf.facing * 14, wolfGroundY + 10, 12, currentTheme.snowColor);
                     wb.bubbleWolf = 'Бух!';
                     wb.bubbleWolfTimer = 1.25;
                   }
@@ -3178,7 +3939,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                 if (!wb.toyBallActive && Math.abs(s.bunny.x - Math.min(w - 190, standX + 185)) < 25) {
                   wb.toyBallActive = true;
                   wb.toyBallX = wolf.x + 18;
-                  wb.toyBallY = groundY - 4;
+                  wb.toyBallY = wolfGroundY - 4;
                   wb.toyBallVx = (s.bunny.x - wb.toyBallX) / 0.72;
                   wb.toyBallVy = -205;
                   wb.bubbleWolf = 'Лови!';
@@ -3239,21 +4000,21 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           } else if (!wolf.onGround) {
             wolf.vy += 650 * dt;
             wolf.y += wolf.vy * dt;
-            if (wolf.y >= groundY - 1) {
-              wolf.y = groundY - 1;
+            if (wolf.y >= wolfGroundY - 1) {
+              wolf.y = wolfGroundY - 1;
               wolf.vy = 0;
               wolf.onGround = true;
-              spawnSnowBurst(wolf.x, groundY + 10, 5);
+              spawnSnowBurst(wolf.x, wolfGroundY + 10, 5);
             }
           } else {
-            wolf.y = groundY - 1;
+            wolf.y += (wolfGroundY - 1 - wolf.y) * Math.min(1, dt * 12);
           }
           wolf.phase += dt * (2.6 + Math.abs(wolf.vx) * 0.045);
           drawWolf(
             wolf,
             currentTheme.scarfPrimary,
             currentTheme.scarfSecondary,
-            groundY,
+            wolfGroundY,
             wb.wolfPosture,
             currentTheme.snowColor
           );
@@ -3275,7 +4036,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
               b.vy = -(135 + Math.random() * 55);
               b.onGround = false;
               b.pounceCooldown = 0.45 + Math.random() * 0.35;
-              s.pawPrints.push({ x: b.x, y: groundY + 10, life: 2.5, facing: b.facing });
+              s.pawPrints.push({ x: b.x, y: bunnyGroundY + 10, life: 2.5, facing: b.facing });
             }
           } else if (st.activeCritters.wolf) {
             if (wb.mode === 'chase') {
@@ -3295,7 +4056,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   b.vy = vault ? -205 : -(145 + Math.random() * 40);
                   b.onGround = false;
                   b.pounceCooldown = 0.25 + Math.random() * 0.2;
-                  s.pawPrints.push({ x: b.x, y: groundY + 10, life: 2.5, facing: b.facing });
+                  s.pawPrints.push({ x: b.x, y: bunnyGroundY + 10, life: 2.5, facing: b.facing });
                 } else if (Math.random() < 0.04) {
                   b.facing = b.x < 140 ? 1 : b.x > w - 140 ? -1 : Math.random() < 0.5 ? 1 : -1;
                   b.vx = b.facing * 68;
@@ -3326,7 +4087,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   if (b.onGround) {
                     wb.bunnyPosture = 'burrowed';
                     b.vx = 0;
-                    if (Math.random() < 0.09) spawnSnowBurst(b.x, groundY + 4, 2, currentTheme.snowColor);
+                    if (Math.random() < 0.09) spawnSnowBurst(b.x, bunnyGroundY + 4, 2, currentTheme.snowColor);
                     if (wb.subTimer > 3.2) {
                       wb.subPhase = 2;
                       wb.subTimer = 0;
@@ -3334,7 +4095,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                       b.vy = -210;
                       b.vx = 85;
                       b.onGround = false;
-                      spawnSnowBurst(b.x, groundY + 8, 18, currentTheme.snowColor);
+                      spawnSnowBurst(b.x, bunnyGroundY + 8, 18, currentTheme.snowColor);
                       wb.bubbleBunny = 'Ку-ку!';
                       wb.bubbleBunnyTimer = 1.2;
                     }
@@ -3366,7 +4127,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
               if (wb.climber === 'bunny') {
                 if (wb.subPhase === 0) {
                   const toBase = treeJumpX + 22 - b.x;
-                  if (Math.abs(toBase) > 16 && b.y >= groundY - 2 && b.onGround && b.pounceCooldown <= 0) {
+                  if (Math.abs(toBase) > 16 && b.y >= bunnyGroundY - 2 && b.onGround && b.pounceCooldown <= 0) {
                     wb.bunnyPosture = 'normal';
                     b.facing = Math.sign(toBase);
                     b.vx = b.facing * 135;
@@ -3516,7 +4277,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
                   wb.bunnyPosture = 'slide';
                   b.vx = 185 * Math.max(0, 1 - wb.subTimer * 0.55);
                   if (Math.abs(b.vx) > 25 && Math.random() < 0.45) {
-                    spawnSnowBurst(b.x - 10, groundY + 10, 2, '#bae6fd', -b.vx * 0.3, -10);
+                    spawnSnowBurst(b.x - 10, bunnyGroundY + 10, 2, '#bae6fd', -b.vx * 0.3, -10);
                   }
                   if (!wb.bubbleBunnyTimer && wb.subTimer < 0.8) {
                     wb.bubbleBunny = 'Уи-и-и!';
@@ -3548,8 +4309,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             b.x += b.vx * dt;
             b.vy += 600 * dt;
             b.y += b.vy * dt;
-            if (b.y >= groundY + 3) {
-              b.y = groundY + 3;
+            if (b.y >= bunnyGroundY + 3) {
+              b.y = bunnyGroundY + 3;
               b.vx = 0;
               b.vy = 0;
               b.onGround = true;
@@ -3558,11 +4319,11 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             if (wb.bunnyPosture === 'slide') {
               b.x += b.vx * dt;
             }
-            b.y = groundY + 3;
+            b.y += (bunnyGroundY + 3 - b.y) * Math.min(1, dt * 12);
           }
           b.x = Math.max(85, Math.min(w - 95, b.x));
           b.phase += dt * 3;
-          drawBunny(b, currentTheme.scarfPrimary, groundY, wb.bunnyPosture, currentTheme.snowColor);
+          drawBunny(b, currentTheme.scarfPrimary, bunnyGroundY, wb.bunnyPosture, currentTheme.snowColor);
           if (wb.bubbleBunnyTimer > 0 && wb.bubbleBunny) {
             drawSpeechBubble(b.x, b.y - 26, wb.bubbleBunny, wb.bubbleBunnyTimer);
           }
@@ -3622,49 +4383,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         }
       }
 
-      // 6. Snowmen & Independent Snowballs Toggle
-      if (st.snowmenEnabled) {
-        const visibleSnowmen =
-          st.monitorLayout === 'single' ? [s.snowmen[1]] : s.snowmen;
-
-        if (st.snowballsEnabled) {
-          const freqSeconds =
-            st.snowballFrequency === 'rare'
-              ? 10.5
-              : st.snowballFrequency === 'normal'
-              ? 6.2
-              : 3.1;
-          s.snowballTimer -= dt;
-          if (s.snowballTimer <= 0) {
-            s.snowballTimer = freqSeconds * (0.75 + Math.random() * 0.5);
-            const chosen = visibleSnowmen[Math.floor(Math.random() * visibleSnowmen.length)];
-            chosen.throwing = true;
-            chosen.windup = 0.01;
-          }
-        }
-
-        visibleSnowmen.forEach((sm) => {
-          sm.bobPhase += dt * 1.8;
-          const sx = sm.side === 'left' ? 46 : w - 46;
-          if (sm.throwing && st.snowballsEnabled) {
-            sm.windup += dt * 2.1;
-            if (sm.windup >= 1) {
-              sm.throwing = false;
-              sm.windup = 0;
-              launchSnowballFrom(sm, w, h);
-            }
-          }
-          drawSnowman(
-            sm,
-            sx,
-            groundY,
-            currentTheme.scarfPrimary,
-            currentTheme.scarfSecondary
-          );
-        });
-      }
-
-      // 7. Flying 3D Snowballs -> Frost Splats
+      // 6. Flying 3D Snowballs -> Frost Splats (snowmen drawn earlier before main desktop snowpack)
       if (st.snowballsEnabled) {
         for (let i = s.snowballs.length - 1; i >= 0; i--) {
           const sb = s.snowballs[i];
@@ -3874,15 +4593,17 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       }
     }
 
-    if (settings.enabled && settings.snowmenEnabled && settings.snowballsEnabled) {
+    if (settings.enabled && settings.snowmenEnabled) {
       const groundY = s.height - 53;
       const visibleSnowmen =
         settings.monitorLayout === 'single' ? [s.snowmen[1]] : s.snowmen;
       for (const sm of visibleSnowmen) {
-        const sx = sm.side === 'left' ? 46 : s.width - 46;
-        if (Math.hypot(x - sx, y - (groundY - 28)) < 38) {
-          sm.throwing = true;
-          sm.windup = 0.01;
+        const sx = sm.x || (sm.side === 'left' ? 46 : s.width - 46);
+        if (Math.hypot(x - sx, y - (groundY - 28)) < 42) {
+          if (settings.snowballsEnabled && !sm.shoveling) {
+            sm.throwing = true;
+            sm.windup = 0.01;
+          }
           return;
         }
       }
@@ -4166,6 +4887,11 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
           onClose={() => setTrayOpen(false)}
           settings={settings}
           onUpdate={onUpdate}
+          onClearDrifts={() => {
+            festiveAudio.unlock();
+            festiveAudio.playChime(3);
+            onClearDrifts();
+          }}
           onTriggerSnowball={() => {
             if (!settings.snowmenEnabled || !settings.snowballsEnabled) return;
             festiveAudio.unlock();
