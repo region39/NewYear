@@ -76,8 +76,9 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
         <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
+            disabled={!settings.snowmenEnabled || !settings.snowballsEnabled}
             onClick={onTriggerSnowball}
-            className="flex items-center justify-center gap-1.5 rounded-md border border-sky-400/25 bg-sky-500/15 px-2.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap"
+            className="flex items-center justify-center gap-1.5 rounded-md border border-sky-400/25 bg-sky-500/15 px-2.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Target className="h-3.5 w-3.5 shrink-0" />
             Бросить снежок
@@ -103,7 +104,7 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
           <input
             type="range"
             min={0}
-            max={180}
+            max={900}
             step={5}
             value={settings.snowDensity}
             onChange={(e) => onUpdate({ snowDensity: Number(e.target.value) })}
@@ -195,10 +196,11 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-2 gap-1.5">
             {(
               [
                 ['fox', 'Лисичка'],
+                ['wolf', 'Волк'],
                 ['bunny', 'Зайчик'],
                 ['owl', 'Совёнок'],
               ] as const
@@ -230,26 +232,60 @@ export const TrayFlyout: React.FC<TrayFlyoutProps> = ({
           </div>
 
           <div className="flex items-center justify-between pt-1">
-            <span className="font-medium text-slate-200">Снеговики и снежки</span>
+            <span className="font-medium text-slate-200">Снеговики</span>
+            <button
+              type="button"
+              onClick={() => onUpdate({ snowmenEnabled: !settings.snowmenEnabled })}
+              className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                settings.snowmenEnabled
+                  ? 'bg-sky-400/20 text-sky-100'
+                  : 'bg-white/5 text-slate-400'
+              }`}
+            >
+              {settings.snowmenEnabled ? 'На экране' : 'Выкл'}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-slate-200">Снежки в экран</span>
             <div className="flex items-center gap-1">
-              {(['rare', 'normal', 'lively'] as SnowballFrequency[]).map((freq) => {
-                const label = freq === 'rare' ? 'Редко' : freq === 'normal' ? 'Обычно' : 'Весело';
-                const isSelected = settings.snowmenEnabled && settings.snowballFrequency === freq;
-                return (
-                  <button
-                    key={freq}
-                    type="button"
-                    onClick={() => onUpdate({ snowmenEnabled: true, snowballFrequency: freq })}
-                    className={`rounded px-2 py-0.5 text-[11px] cursor-pointer transition-colors ${
-                      isSelected
-                        ? 'bg-sky-400/25 text-sky-100'
-                        : 'bg-white/5 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                onClick={() => onUpdate({ snowballsEnabled: !settings.snowballsEnabled })}
+                className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                  settings.snowballsEnabled
+                    ? 'bg-sky-400/25 text-sky-100'
+                    : 'bg-rose-500/20 text-rose-200'
+                }`}
+              >
+                {settings.snowballsEnabled ? 'Вкл' : 'Выкл'}
+              </button>
+              {settings.snowballsEnabled &&
+                (['rare', 'normal', 'lively'] as SnowballFrequency[]).map((freq) => {
+                  const label =
+                    freq === 'rare' ? 'Редко' : freq === 'normal' ? 'Обычно' : 'Весело';
+                  const isSelected = settings.snowballFrequency === freq;
+                  return (
+                    <button
+                      key={freq}
+                      type="button"
+                      onClick={() =>
+                        onUpdate({
+                          snowmenEnabled: true,
+                          snowballsEnabled: true,
+                          snowballFrequency: freq,
+                        })
+                      }
+                      className={`rounded px-1.5 py-0.5 text-[11px] cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-white/15 text-white'
+                          : 'bg-white/5 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
             </div>
           </div>
         </div>

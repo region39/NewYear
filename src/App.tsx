@@ -44,7 +44,8 @@ export default function App() {
   useEffect(() => {
     festiveAudio.setConfig(settings.soundEnabled, settings.soundVolume);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+      const toStore = { ...settings, customWallpaperUrl: null };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(toStore));
     } catch {
       // Ignore storage quota errors
     }
@@ -153,11 +154,12 @@ export default function App() {
 
               <button
                 type="button"
+                disabled={!settings.snowmenEnabled || !settings.snowballsEnabled}
                 onClick={() => {
                   festiveAudio.unlock();
                   setSnowballSignal((n) => n + 1);
                 }}
-                className="flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Target className="h-3.5 w-3.5" />
                 Кинуть снежок
@@ -194,9 +196,9 @@ export default function App() {
               <Snowflake className="h-3.5 w-3.5 text-amber-300" />
               <span>Тема: {theme.name}</span>
               <span aria-hidden="true">·</span>
-              <span>Подведите курсор к лисичке, зайчику или совёнку, чтобы поиграть</span>
+              <span>Проведите мышкой по сугробам на окнах, иконках и панели, чтобы смахнуть снег</span>
               <span aria-hidden="true">·</span>
-              <span>Клик по ледяному пятну стирает снежок со стекла</span>
+              <span>Вне нижней зоны волк гоняется за зайцем, а к лисице прилетает ворона с сыром</span>
             </div>
             <button
               type="button"

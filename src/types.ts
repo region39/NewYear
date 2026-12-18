@@ -19,6 +19,7 @@ export type FpsCap = 30 | 60;
 
 export interface ActiveCritters {
   fox: boolean;
+  wolf: boolean;
   bunny: boolean;
   owl: boolean;
 }
@@ -36,6 +37,7 @@ export interface AppSettings {
   activeCritters: ActiveCritters;
   critterPlayfulness: number;
   snowmenEnabled: boolean;
+  snowballsEnabled: boolean;
   snowballFrequency: SnowballFrequency;
   soundEnabled: boolean;
   soundVolume: number;
@@ -43,6 +45,7 @@ export interface AppSettings {
   fpsCap: FpsCap;
   lowCpuIdlePause: boolean;
   showDesktopWindow: boolean;
+  customWallpaperUrl: string | null;
 }
 
 export interface SimulationStats {

@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Cpu,
+  ImagePlus,
   Monitor,
   Rabbit,
+  RotateCcw,
   Snowflake,
   Sparkles,
   Target,
@@ -33,6 +35,21 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
   onTriggerSnowball,
   onResetDefaults,
 }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleScreenshotUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onUpdate({ customWallpaperUrl: reader.result });
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
   return (
     <div className="space-y-8">
       {/* Section 1: Themes & Atmosphere */}
@@ -40,19 +57,47 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
         <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-slate-800/80 pb-3">
           <div>
             <h2 className="font-display text-2xl font-semibold text-white">
-              Темы оформления рабочего стола
+              Темы оформления и ваш экран Windows 10
             </h2>
             <p className="mt-1 text-sm text-slate-400">
-              Выбор палитры меняет атмосферу обоев, оттенок снега, цвета гирлянд и шарфики зверят.
+              В нативном приложении эффекты рисуются прямо поверх вашего существующего стола и окон.
+              Здесь можно примерить тему или загрузить скриншот своего экрана.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onResetDefaults}
-            className="text-xs font-medium text-slate-400 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            Сбросить настройки
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              onChange={handleScreenshotUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#0d1728] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-amber-300/50 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <ImagePlus className="h-3.5 w-3.5 text-amber-300" />
+              Примерить на своём скриншоте
+            </button>
+            {settings.customWallpaperUrl && (
+              <button
+                type="button"
+                onClick={() => onUpdate({ customWallpaperUrl: null })}
+                className="flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Вернуть тему
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onResetDefaults}
+              className="text-xs font-medium text-slate-400 hover:text-amber-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Сбросить настройки
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -145,7 +190,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
               <input
                 type="range"
                 min={0}
-                max={180}
+                max={900}
                 step={5}
                 value={settings.snowDensity}
                 onChange={(e) => onUpdate({ snowDensity: Number(e.target.value) })}
@@ -215,12 +260,12 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             </div>
 
             <label className="flex items-center justify-between pt-1 text-xs text-slate-300 cursor-pointer">
-              <span>Снежные шапки на иконках и окнах</span>
+              <span>Сугробы на окнах, иконках и панели (смахиваются мышкой)</span>
               <input
                 type="checkbox"
                 checked={settings.snowCapsOnIcons}
                 onChange={(e) => onUpdate({ snowCapsOnIcons: e.target.checked })}
-                className="h-4 w-4 accent-amber-400 rounded cursor-pointer"
+                className="h-4 w-4 accent-amber-400 rounded cursor-pointer ml-2 shrink-0"
               />
             </label>
           </div>
@@ -251,10 +296,11 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
               <span className="block text-xs text-slate-300">
                 Активные персонажи (бегают за мышкой)
               </span>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 {(
                   [
                     ['fox', 'Лисичка'],
+                    ['wolf', 'Волк'],
                     ['bunny', 'Зайчик'],
                     ['owl', 'Совёнок'],
                   ] as const
@@ -311,7 +357,7 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
             <div className="border-t border-slate-800 pt-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-medium text-slate-200">
-                  Снежки от снеговиков в экран
+                  Снеговики на панели задач
                 </span>
                 <button
                   type="button"
@@ -326,19 +372,41 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
                 </button>
               </div>
 
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-200">
+                  Бросание снежков в экран
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ snowballsEnabled: !settings.snowballsEnabled })}
+                  className={`rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors ${
+                    settings.snowballsEnabled
+                      ? 'bg-sky-400/20 text-sky-200'
+                      : 'bg-rose-500/20 text-rose-200'
+                  }`}
+                >
+                  {settings.snowballsEnabled ? 'Вкл' : 'Отключены'}
+                </button>
+              </div>
+
               <div className="grid grid-cols-3 gap-2">
                 {(['rare', 'normal', 'lively'] as SnowballFrequency[]).map((freq) => {
                   const label =
                     freq === 'rare' ? 'Редко' : freq === 'normal' ? 'Обычно' : 'Весело';
-                  const active = settings.snowballFrequency === freq;
+                  const active = settings.snowballsEnabled && settings.snowballFrequency === freq;
                   return (
                     <button
                       key={freq}
                       type="button"
+                      disabled={!settings.snowballsEnabled}
                       onClick={() =>
-                        onUpdate({ snowmenEnabled: true, snowballFrequency: freq })
+                        onUpdate({
+                          snowmenEnabled: true,
+                          snowballsEnabled: true,
+                          snowballFrequency: freq,
+                        })
                       }
-                      className={`rounded-md border py-1.5 text-xs cursor-pointer transition-colors ${
+                      className={`rounded-md border py-1.5 text-xs cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         active
                           ? 'border-sky-400/60 bg-sky-500/15 text-sky-100'
                           : 'border-slate-800 bg-[#0a1220] text-slate-400 hover:text-slate-200'
@@ -352,11 +420,12 @@ export const ControlDeck: React.FC<ControlDeckProps> = ({
 
               <button
                 type="button"
+                disabled={!settings.snowmenEnabled || !settings.snowballsEnabled}
                 onClick={() => {
                   festiveAudio.unlock();
                   onTriggerSnowball();
                 }}
-                className="flex w-full items-center justify-center gap-2 rounded-md border border-sky-400/35 bg-sky-500/15 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer"
+                className="flex w-full items-center justify-center gap-2 rounded-md border border-sky-400/35 bg-sky-500/15 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Target className="h-3.5 w-3.5" />
                 Бросить снежок в экран сейчас

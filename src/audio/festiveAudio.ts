@@ -134,7 +134,7 @@ class FestiveAudioEngine {
   }
 
   // Cute playful critter sound when chasing cursor or clicked
-  public playCritterChirrup(kind: 'fox' | 'bunny' | 'owl') {
+  public playCritterChirrup(kind: 'fox' | 'wolf' | 'bunny' | 'owl') {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
@@ -153,6 +153,19 @@ class FestiveAudioEngine {
       gain.connect(ctx.destination);
       osc.start(now);
       osc.stop(now + 0.26);
+    } else if (kind === 'wolf') {
+      // Friendly husky/wolf pup playful yip
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(310, now);
+      osc.frequency.exponentialRampToValueAtTime(540, now + 0.06);
+      osc.frequency.exponentialRampToValueAtTime(390, now + 0.15);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12 * this.volume, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.2);
     } else if (kind === 'fox') {
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(680, now);
@@ -200,6 +213,123 @@ class FestiveAudioEngine {
       osc.start(now + i * 0.032);
       osc.stop(now + i * 0.032 + 0.28);
     });
+  }
+  // Soft powdery swish when brushing snow off elements with the mouse
+  public playSnowBrush(intensity = 0.5) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const bufferSize = Math.floor(ctx.sampleRate * 0.085);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.sin((i / bufferSize) * Math.PI);
+    }
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1600, now);
+    filter.Q.value = 0.9;
+
+    const gain = ctx.createGain();
+    const vol = Math.min(0.08, 0.03 + intensity * 0.05) * this.volume;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(vol, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    noise.start(now);
+  }
+
+  // Raspy playful crow caw ("Кар-р!") for the Crow and Fox fable
+  public playCrowCaw() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    [0, 0.24].forEach((offset, idx) => {
+      const t0 = now + offset;
+      const dur = idx === 0 ? 0.19 : 0.24;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(520, t0);
+      osc.frequency.exponentialRampToValueAtTime(340, t0 + dur);
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1050, t0);
+      filter.frequency.exponentialRampToValueAtTime(720, t0 + dur);
+      filter.Q.value = 3.2;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.11 * this.volume, t0 + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    });
+  }
+
+  // Cheerful nibble chime when the Fox catches and eats the fallen cheese
+  public playCheeseEat() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    [659.25, 783.99, 1046.5].forEach((freq, i) => {
+      const t0 = now + i * 0.065;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t0);
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.exponentialRampToValueAtTime(0.095 * this.volume, t0 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.18);
+    });
+  }
+
+  // Soft playful cartoon wolf howl ("Ау-у-у!") under the red star
+  public playWolfHowl() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(385, now + 0.22);
+    osc.frequency.exponentialRampToValueAtTime(325, now + 0.58);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(950, now);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.095 * this.volume, now + 0.08);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.65);
   }
 }
 

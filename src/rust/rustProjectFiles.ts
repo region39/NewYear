@@ -4,13 +4,13 @@ export const RUST_PROJECT_FILES: RustSourceFile[] = [
   {
     path: 'Cargo.toml',
     title: 'Cargo.toml',
-    summary: 'Зависимости: Win32 + Direct2D/DirectComposition, системный трей (tray-icon + muda), звук (rodio), serde.',
+    summary: 'Зависимости: Win32 + Direct2D/DirectComposition, DwmApi (поиск открытых окон Windows 10), системный трей, звук (rodio).',
     language: 'toml',
     content: `[package]
 name = "novogodnyaya-skazka"
 version = "1.0.0"
 edition = "2021"
-description = "Локальное Windows 10 приложение — Новогодняя сказка на рабочем столе (Direct2D + DirectComposition)"
+description = "Локальное Windows 10 приложение — Новогодняя сказка на существующем рабочем столе (Direct2D + DirectComposition)"
 
 [dependencies]
 rand = "0.8"
@@ -29,6 +29,7 @@ features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
@@ -51,7 +52,7 @@ strip = true
   {
     path: 'src/main.rs',
     title: 'src/main.rs',
-    summary: 'Точка входа без консоли, прозрачные клик-сквозные окна на каждый монитор и low-CPU цикл кадров.',
+    summary: 'Прозрачный клик-сквозной оверлей поверх существующего экрана Windows 10, считывание положения мыши и открытых окон.',
     language: 'rust',
     content: `#![windows_subsystem = "windows"]
 
@@ -82,12 +83,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use audio::FestiveAudio;
 use config::AppConfig;
 use entities::WorldState;
-use monitors::{enumerate_monitors, MonitorOverlay};
+use monitors::{enumerate_monitors, enumerate_visible_window_tops, MonitorOverlay};
 use renderer::DCompOverlayRenderer;
 use tray::{TrayCommand, TrayController};
 
 struct MonitorWindow {
-    hwnd: HWND,
+    _hwnd: HWND,
     info: MonitorOverlay,
     renderer: DCompOverlayRenderer,
 }
@@ -142,8 +143,10 @@ fn main() -> Result<()> {
 
     let monitors = enumerate_monitors();
     let mut windows: Vec<MonitorWindow> = Vec::with_capacity(monitors.len());
+    let mut overlay_hwnds: Vec<HWND> = Vec::with_capacity(monitors.len());
 
     for mon in monitors {
+        // WS_EX_LAYERED | WS_EX_TRANSPARENT: clicks pass right through to the existing Win10 desktop & apps
         let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
@@ -168,18 +171,22 @@ fn main() -> Result<()> {
         };
 
         let renderer = DCompOverlayRenderer::new(hwnd, mon.width() as u32, mon.height() as u32)?;
+        overlay_hwnds.push(hwnd);
         windows.push(MonitorWindow {
-            hwnd,
+            _hwnd: hwnd,
             info: mon,
             renderer,
         });
     }
 
-    let mut world = WorldState::new(&windows.iter().map(|w| w.info.clone()).collect::<Vec<_>>());
+    let monitor_infos: Vec<MonitorOverlay> = windows.iter().map(|w| w.info.clone()).collect();
+    let mut world = WorldState::new(&monitor_infos);
     let wait_timer = unsafe { CreateWaitableTimerW(None, false, None)? };
 
     let mut msg = MSG::default();
     let mut last_tick = Instant::now();
+    let mut last_window_scan = Instant::now() - Duration::from_secs(1);
+    let mut prev_cursor = POINT::default();
 
     'app_loop: loop {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
@@ -192,7 +199,6 @@ fn main() -> Result<()> {
             }
         }
 
-        // Handle commands from the Windows 10 statusbar / system tray
         for cmd in tray.poll_commands() {
             match cmd {
                 TrayCommand::ToggleEnabled => {
@@ -212,9 +218,25 @@ fn main() -> Result<()> {
                     cfg.critters_enabled = !cfg.critters_enabled;
                     cfg.save();
                 }
+                TrayCommand::ToggleSnowmen => {
+                    cfg.snowmen_enabled = !cfg.snowmen_enabled;
+                    if !cfg.snowmen_enabled {
+                        world.clear_snowballs();
+                    }
+                    cfg.save();
+                }
+                TrayCommand::ToggleSnowballs => {
+                    cfg.snowballs_enabled = !cfg.snowballs_enabled;
+                    if !cfg.snowballs_enabled {
+                        world.clear_snowballs();
+                    }
+                    cfg.save();
+                }
                 TrayCommand::ThrowSnowballNow => {
-                    world.trigger_snowball();
-                    audio.play_throw(cfg.sound_enabled, cfg.sound_volume);
+                    if cfg.snowmen_enabled && cfg.snowballs_enabled {
+                        world.trigger_snowball();
+                        audio.play_throw(cfg.sound_enabled, cfg.sound_volume);
+                    }
                 }
                 TrayCommand::ToggleSound => {
                     cfg.sound_enabled = !cfg.sound_enabled;
@@ -237,19 +259,38 @@ fn main() -> Result<()> {
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.05);
         last_tick = now;
 
-        // Low-CPU idle throttle when fullscreen game/video is active
+        // Rescan existing Windows 10 open windows ~4 times/sec so snow accumulates on their titlebars
+        if cfg.snow_accumulation && now.duration_since(last_window_scan) >= Duration::from_millis(250) {
+            last_window_scan = now;
+            let win_tops = enumerate_visible_window_tops(&overlay_hwnds);
+            world.sync_window_surfaces(&win_tops);
+        }
+
         let paused_fullscreen = cfg.pause_on_fullscreen && is_fullscreen_busy();
         if cfg.enabled && !paused_fullscreen {
             let mut pt = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut pt);
             }
-            let events = world.update(dt, pt.x as f32, pt.y as f32, &cfg);
+            let vx = (pt.x - prev_cursor.x) as f32;
+            let vy = (pt.y - prev_cursor.y) as f32;
+            prev_cursor = pt;
+
+            let events = world.update(dt, pt.x as f32, pt.y as f32, vx, vy, &cfg);
             if events.snowball_splat {
                 audio.play_splat(cfg.sound_enabled, cfg.sound_volume);
             }
             if events.critter_chirp {
                 audio.play_chirp(cfg.sound_enabled, cfg.sound_volume);
+            }
+            if events.crow_caw {
+                audio.play_caw(cfg.sound_enabled, cfg.sound_volume);
+            }
+            if events.cheese_eat {
+                audio.play_chime(cfg.sound_enabled, cfg.sound_volume);
+            }
+            if events.wolf_howl {
+                audio.play_howl(cfg.sound_enabled, cfg.sound_volume);
             }
 
             for win in &mut windows {
@@ -263,7 +304,6 @@ fn main() -> Result<()> {
             continue;
         }
 
-        // Precision waitable timer keeps CPU < 1.5%
         let frame_ns = (1_000_000_000i64) / (cfg.fps_cap as i64);
         let due_time = -(frame_ns / 100);
         unsafe {
@@ -279,11 +319,16 @@ fn main() -> Result<()> {
   {
     path: 'src/monitors.rs',
     title: 'src/monitors.rs',
-    summary: 'Поиск всех подключённых мониторов (EnumDisplayMonitors) и точное определение панели задач Windows 10.',
+    summary: 'Поиск мониторов, панели задач и верхних границ открытых окон Windows 10 (DwmGetWindowAttribute) для накопления сугробов.',
     language: 'rust',
-    content: `use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    content: `use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETTASKBARPOS, APPBARDATA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    WS_EX_TOOLWINDOW,
+};
 
 #[derive(Clone, Debug)]
 pub struct MonitorOverlay {
@@ -302,6 +347,14 @@ impl MonitorOverlay {
     pub fn height(&self) -> i32 {
         self.rect.bottom - self.rect.top
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct WindowTopEdge {
+    pub id: isize,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
 }
 
 unsafe extern "system" fn monitor_enum_proc(
@@ -341,7 +394,6 @@ pub fn enumerate_monitors() -> Vec<MonitorOverlay> {
         let ptr = &mut monitors as *mut Vec<MonitorOverlay> as isize;
         let _ = EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr));
 
-        // Refine primary taskbar edge via SHAppBarMessage
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             ..Default::default()
@@ -356,17 +408,87 @@ pub fn enumerate_monitors() -> Vec<MonitorOverlay> {
     }
     monitors
 }
+
+struct WindowScanCtx<'a> {
+    exclude: &'a [HWND],
+    found: Vec<WindowTopEdge>,
+}
+
+unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut WindowScanCtx);
+    if ctx.exclude.contains(&hwnd) {
+        return BOOL(1);
+    }
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    let mut cloaked: u32 = 0;
+    let _ = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        std::mem::size_of::<u32>() as u32,
+    );
+    if cloaked != 0 {
+        return BOOL(1);
+    }
+
+    let mut rect = RECT::default();
+    let got_bounds = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rect as *mut RECT as *mut _,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        || GetWindowRect(hwnd, &mut rect).is_ok();
+
+    if got_bounds {
+        let width = (rect.right - rect.left) as f32;
+        let height = (rect.bottom - rect.top) as f32;
+        if width >= 140.0 && height >= 80.0 && rect.top > 12 {
+            ctx.found.push(WindowTopEdge {
+                id: hwnd.0 as isize,
+                left: rect.left as f32,
+                top: rect.top as f32,
+                width,
+            });
+        }
+    }
+
+    BOOL(1)
+}
+
+pub fn enumerate_visible_window_tops(exclude: &[HWND]) -> Vec<WindowTopEdge> {
+    let mut ctx = WindowScanCtx {
+        exclude,
+        found: Vec::with_capacity(16),
+    };
+    unsafe {
+        let ptr = &mut ctx as *mut WindowScanCtx as isize;
+        let _ = EnumWindows(Some(window_enum_proc), LPARAM(ptr));
+    }
+    ctx.found.truncate(8);
+    ctx.found
+}
 `,
   },
   {
     path: 'src/renderer.rs',
     title: 'src/renderer.rs',
-    summary: 'Аппаратный рендер Direct3D11 + Direct2D + DirectComposition с истинной альфа-прозрачностью для DWM.',
+    summary: 'Аппаратный рендер Direct3D11 + Direct2D + DirectComposition: естественные снежинки, неравномерные сугробы на окнах, гирлянды и зверята.',
     language: 'rust',
     content: `use windows::core::{Interface, Result};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
@@ -389,7 +511,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::config::AppConfig;
-use crate::entities::WorldState;
+use crate::entities::{CritterKind, FablePhase, SnowDriftSurface, WbSceneMode, WorldState};
 use crate::monitors::MonitorOverlay;
 
 pub struct DCompOverlayRenderer {
@@ -398,6 +520,7 @@ pub struct DCompOverlayRenderer {
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
+    d2d_factory: ID2D1Factory1,
     d2d_context: ID2D1DeviceContext,
     snow_brush: ID2D1SolidColorBrush,
     bulb_brush: ID2D1SolidColorBrush,
@@ -465,7 +588,7 @@ impl DCompOverlayRenderer {
             dcomp_device.Commit()?;
 
             let snow_brush = d2d_context.CreateSolidColorBrush(
-                &D2D1_COLOR_F { r: 0.94, g: 0.97, b: 1.0, a: 0.9 },
+                &D2D1_COLOR_F { r: 0.94, g: 0.97, b: 1.0, a: 0.92 },
                 None,
             )?;
             let bulb_brush = d2d_context.CreateSolidColorBrush(
@@ -479,6 +602,7 @@ impl DCompOverlayRenderer {
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
                 swap_chain,
+                d2d_factory,
                 d2d_context,
                 snow_brush,
                 bulb_brush,
@@ -493,6 +617,81 @@ impl DCompOverlayRenderer {
             self.d2d_context.EndDraw(None, None)?;
             self.swap_chain.Present(1, 0).ok()?;
         }
+        Ok(())
+    }
+
+    unsafe fn draw_drift_surface(
+        &self,
+        surf: &SnowDriftSurface,
+        ox: f32,
+        oy: f32,
+        mw: f32,
+    ) -> Result<()> {
+        if surf.bins.len() < 2 || surf.left + surf.width < ox || surf.left > ox + mw {
+            return Ok(());
+        }
+        let geometry = self.d2d_factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        let base_y = surf.top - oy + 1.0;
+        let start_x = surf.left - ox;
+        sink.BeginFigure(D2D_POINT_2F { x: start_x, y: base_y }, D2D1_FIGURE_BEGIN_FILLED);
+
+        for (i, h) in surf.bins.iter().enumerate() {
+            let px = start_x + (i as f32 + 0.5) * surf.bin_size;
+            let py = base_y - *h;
+            sink.AddLine(D2D_POINT_2F { x: px, y: py });
+        }
+
+        sink.AddLine(D2D_POINT_2F { x: start_x + surf.width, y: base_y });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+
+        self.snow_brush.SetOpacity(0.92);
+        self.d2d_context.FillGeometry(&geometry, &self.snow_brush, None);
+        Ok(())
+    }
+
+    unsafe fn draw_red_star_topper(&self, cx: f32, cy: f32, time: f32) -> Result<()> {
+        let pulse = 0.72 + 0.28 * (time * 3.1).sin();
+        self.bulb_brush.SetColor(&D2D1_COLOR_F {
+            r: 0.96,
+            g: 0.16,
+            b: 0.16,
+            a: 0.34 * pulse,
+        });
+        self.d2d_context.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: 20.0,
+                radiusY: 20.0,
+            },
+            &self.bulb_brush,
+        );
+
+        let geometry = self.d2d_factory.CreatePathGeometry()?;
+        let sink = geometry.Open()?;
+        let outer_r = 12.5;
+        let inner_r = 5.2;
+        for i in 0..10 {
+            let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
+            let r = if i % 2 == 0 { outer_r } else { inner_r };
+            let pt = D2D_POINT_2F {
+                x: cx + angle.cos() * r,
+                y: cy + angle.sin() * r,
+            };
+            if i == 0 {
+                sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED);
+            } else {
+                sink.AddLine(pt);
+            }
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+
+        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.93, g: 0.14, b: 0.14, a: 0.99 });
+        self.d2d_context.FillGeometry(&geometry, &self.bulb_brush, None);
+        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.99, g: 0.85, b: 0.45, a: 0.85 });
+        self.d2d_context.DrawGeometry(&geometry, &self.bulb_brush, 1.1, None);
         Ok(())
     }
 
@@ -512,22 +711,58 @@ impl DCompOverlayRenderer {
             self.d2d_context.BeginDraw();
             self.d2d_context.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
-            // 1. Snowflakes falling within this monitor bounds
-            for f in &world.flakes {
-                let lx = f.x - ox;
-                let ly = f.y - oy;
-                if lx >= -8.0 && lx <= mw + 8.0 && ly >= -8.0 && ly <= mh + 8.0 {
-                    self.snow_brush.SetOpacity(0.4 + f.z * 0.55);
-                    let ellipse = D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: lx, y: ly },
-                        radiusX: f.radius,
-                        radiusY: f.radius,
-                    };
-                    self.d2d_context.FillEllipse(&ellipse, &self.snow_brush);
+            // 1. Uneven wind-driven snowdrifts on taskbar and open Windows 10 windows
+            if cfg.snow_accumulation {
+                let _ = self.draw_drift_surface(&world.taskbar_drift, ox, oy, mw);
+                for surf in &world.window_drifts {
+                    let _ = self.draw_drift_surface(surf, ox, oy, mw);
                 }
             }
 
-            // 2. Taskbar garlands along the bottom edge
+            // 2. Crystalline 6-branch snowflakes (never round!) + star burst shards
+            for f in &world.flakes {
+                let lx = f.x - ox;
+                let ly = f.y - oy;
+                if lx >= -12.0 && lx <= mw + 12.0 && ly >= -12.0 && ly <= mh + 12.0 {
+                    self.snow_brush.SetOpacity(0.32 + f.z * 0.65);
+                    let arm = 2.2 + f.radius * 1.45;
+                    for a in 0..3 {
+                        let ang = f.tilt + (a as f32) * (std::f32::consts::PI / 3.0);
+                        let dx = ang.cos() * arm;
+                        let dy = ang.sin() * arm;
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: lx - dx, y: ly - dy },
+                            D2D_POINT_2F { x: lx + dx, y: ly + dy },
+                            &self.snow_brush,
+                            1.15,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            for b in &world.bursts {
+                let lx = b.x - ox;
+                let ly = b.y - oy;
+                self.snow_brush.SetOpacity((b.life / 0.9).min(0.95));
+                let arm = b.radius * 1.4;
+                self.d2d_context.DrawLine(
+                    D2D_POINT_2F { x: lx - arm, y: ly },
+                    D2D_POINT_2F { x: lx + arm, y: ly },
+                    &self.snow_brush,
+                    1.0,
+                    None,
+                );
+                self.d2d_context.DrawLine(
+                    D2D_POINT_2F { x: lx, y: ly - arm },
+                    D2D_POINT_2F { x: lx, y: ly + arm },
+                    &self.snow_brush,
+                    1.0,
+                    None,
+                );
+            }
+
+            // 3. Taskbar garlands along the bottom edge
             if cfg.garlands_enabled {
                 let palette = cfg.theme.garland_colors();
                 let bulb_count = ((mw / 28.0) as usize).max(12);
@@ -550,53 +785,213 @@ impl DCompOverlayRenderer {
                 }
             }
 
-            // 3. Playful critters + flying snowballs + glass frost splats
+            // 4. Snowy spruce tree, Crow & Cheese fable + Playful critters
             if cfg.critters_enabled {
-                for c in &world.critters {
-                    let lx = c.x - ox;
-                    let ly = c.y - oy;
-                    if lx >= -40.0 && lx <= mw + 40.0 {
-                        let (r, g, b) = c.body_rgb();
-                        self.bulb_brush.SetColor(&D2D1_COLOR_F { r, g, b, a: 0.98 });
+                let tx = world.fable.tree_x - ox;
+                if tx >= -80.0 && tx <= mw + 80.0 {
+                    // Tapered spruce trunk + left crow perch branch
+                    self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.27, g: 0.17, b: 0.12, a: 1.0 });
+                    self.d2d_context.DrawLine(
+                        D2D_POINT_2F { x: tx, y: taskbar_y },
+                        D2D_POINT_2F { x: tx, y: taskbar_y - 165.0 },
+                        &self.bulb_brush,
+                        9.0,
+                        None,
+                    );
+                    self.d2d_context.DrawLine(
+                        D2D_POINT_2F { x: tx - 2.0, y: taskbar_y - 104.0 },
+                        D2D_POINT_2F { x: tx - 32.0, y: taskbar_y - 117.0 },
+                        &self.bulb_brush,
+                        4.2,
+                        None,
+                    );
+
+                    // Layered drooping spruce tiers + snow cushions
+                    let tiers = [
+                        (32.0f32, 56.0f32, 13.0f32),
+                        (54.0, 48.0, 12.0),
+                        (76.0, 40.0, 11.0),
+                        (98.0, 32.0, 9.0),
+                        (120.0, 24.0, 7.0),
+                        (142.0, 16.0, 5.0),
+                    ];
+                    for (by, span, droop) in tiers {
+                        let y0 = taskbar_y - by;
+                        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.08, g: 0.30, b: 0.21, a: 0.98 });
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: tx, y: y0 },
+                            D2D_POINT_2F { x: tx - span, y: y0 + droop },
+                            &self.bulb_brush,
+                            11.0,
+                            None,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: tx, y: y0 },
+                            D2D_POINT_2F { x: tx + span, y: y0 + droop },
+                            &self.bulb_brush,
+                            11.0,
+                            None,
+                        );
+                        self.snow_brush.SetOpacity(0.88);
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: tx - 3.0, y: y0 - 4.0 },
+                            D2D_POINT_2F { x: tx - span * 0.85, y: y0 + droop - 4.0 },
+                            &self.snow_brush,
+                            4.5,
+                            None,
+                        );
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F { x: tx + 3.0, y: y0 - 4.0 },
+                            D2D_POINT_2F { x: tx + span * 0.85, y: y0 + droop - 4.0 },
+                            &self.snow_brush,
+                            4.5,
+                            None,
+                        );
+                    }
+                    let _ = self.draw_red_star_topper(tx, taskbar_y - 173.0, world.time);
+                }
+
+                if world.fable.phase != FablePhase::Idle {
+                    let cx = world.fable.crow_x - ox;
+                    let cy = world.fable.crow_y - oy;
+                    if cx >= -40.0 && cx <= mw + 40.0 {
+                        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.12, g: 0.16, b: 0.23, a: 0.98 });
                         self.d2d_context.FillEllipse(
                             &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: lx, y: ly },
-                                radiusX: 13.0,
-                                radiusY: 9.0,
+                                point: D2D_POINT_2F { x: cx, y: cy },
+                                radiusX: 11.0,
+                                radiusY: 7.0,
+                            },
+                            &self.bulb_brush,
+                        );
+                        if world.fable.has_cheese_in_beak {
+                            self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.98, g: 0.80, b: 0.08, a: 1.0 });
+                            self.d2d_context.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: cx - 13.0, y: cy - 2.0 },
+                                    radiusX: 5.5,
+                                    radiusY: 4.0,
+                                },
+                                &self.bulb_brush,
+                            );
+                        }
+                    }
+                    if world.fable.phase == FablePhase::CheeseFalling {
+                        let chx = world.fable.cheese_x - ox;
+                        let chy = world.fable.cheese_y - oy;
+                        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.98, g: 0.80, b: 0.08, a: 1.0 });
+                        self.d2d_context.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: chx, y: chy },
+                                radiusX: 6.5,
+                                radiusY: 4.5,
                             },
                             &self.bulb_brush,
                         );
                     }
                 }
+
+                // Protective guard crow when Wolf or Bunny hops onto the spruce
+                if world.wb_scene.guard_crow_active {
+                    let gx = world.wb_scene.guard_crow_x - ox;
+                    let gy = world.wb_scene.guard_crow_y - oy;
+                    if gx >= -40.0 && gx <= mw + 40.0 {
+                        self.bulb_brush.SetColor(&D2D1_COLOR_F { r: 0.11, g: 0.15, b: 0.22, a: 0.98 });
+                        self.d2d_context.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: gx, y: gy },
+                                radiusX: 10.5,
+                                radiusY: 6.5,
+                            },
+                            &self.bulb_brush,
+                        );
+                    }
+                }
+
+                // Toy snowball tossed between Wolf & Bunny
+                if world.wb_scene.toy_ball_active {
+                    let p = world.wb_scene.toy_ball_progress;
+                    let tbx = world.wb_scene.toy_ball_from_x
+                        + (world.wb_scene.toy_ball_to_x - world.wb_scene.toy_ball_from_x) * p
+                        - ox;
+                    let tby = world.ground_y - 10.0 - (p * std::f32::consts::PI).sin() * 44.0 - oy;
+                    self.snow_brush.SetOpacity(0.96);
+                    self.d2d_context.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: tbx, y: tby },
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        },
+                        &self.snow_brush,
+                    );
+                }
+
+                for c in &world.critters {
+                    let lx = c.x - ox;
+                    let ly = c.y - oy;
+                    if lx >= -40.0 && lx <= mw + 40.0 {
+                        let is_burrowed = (matches!(c.kind, CritterKind::Wolf) && world.wb_scene.wolf_burrowed)
+                            || (matches!(c.kind, CritterKind::Bunny) && world.wb_scene.bunny_burrowed);
+                        if is_burrowed {
+                            self.snow_brush.SetOpacity(0.95);
+                            self.d2d_context.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: lx, y: taskbar_y - 4.0 },
+                                    radiusX: 20.0,
+                                    radiusY: 10.0,
+                                },
+                                &self.snow_brush,
+                            );
+                        } else {
+                            let (r, g, b) = c.body_rgb();
+                            let ry = if matches!(c.kind, CritterKind::Wolf) && world.wb_scene.mode == WbSceneMode::HowlChorus {
+                                11.5
+                            } else {
+                                9.0
+                            };
+                            self.bulb_brush.SetColor(&D2D1_COLOR_F { r, g, b, a: 0.98 });
+                            self.d2d_context.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: lx, y: ly },
+                                    radiusX: 13.0,
+                                    radiusY: ry,
+                                },
+                                &self.bulb_brush,
+                            );
+                        }
+                    }
+                }
             }
 
-            for sb in &world.snowballs {
-                let lx = sb.current_x() - ox;
-                let ly = sb.current_y() - oy;
-                let rad = 6.0 + sb.progress * 26.0;
-                self.snow_brush.SetOpacity(0.95);
-                self.d2d_context.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: lx, y: ly },
-                        radiusX: rad,
-                        radiusY: rad,
-                    },
-                    &self.snow_brush,
-                );
-            }
+            if cfg.snowmen_enabled && cfg.snowballs_enabled {
+                for sb in &world.snowballs {
+                    let lx = sb.current_x() - ox;
+                    let ly = sb.current_y() - oy;
+                    let rad = 6.0 + sb.progress * 26.0;
+                    self.snow_brush.SetOpacity(0.95);
+                    self.d2d_context.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: lx, y: ly },
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        &self.snow_brush,
+                    );
+                }
 
-            for sp in &world.splats {
-                let lx = sp.x - ox;
-                let ly = sp.y - oy;
-                self.snow_brush.SetOpacity((sp.life / 1.8).min(0.88));
-                self.d2d_context.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: lx, y: ly },
-                        radiusX: sp.radius,
-                        radiusY: sp.radius * 0.9,
-                    },
-                    &self.snow_brush,
-                );
+                for sp in &world.splats {
+                    let lx = sp.x - ox;
+                    let ly = sp.y - oy;
+                    self.snow_brush.SetOpacity((sp.life / 1.8).min(0.88));
+                    self.d2d_context.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: lx, y: ly },
+                            radiusX: sp.radius,
+                            radiusY: sp.radius * 0.9,
+                        },
+                        &self.snow_brush,
+                    );
+                }
             }
 
             self.d2d_context.EndDraw(None, None)?;
@@ -610,11 +1005,11 @@ impl DCompOverlayRenderer {
   {
     path: 'src/entities.rs',
     title: 'src/entities.rs',
-    summary: 'Симуляция снега, игривых зверят (бегут к курсору мыши) и снеговиков, кидающих снежки в экран.',
+    summary: 'Неравномерные сугробы от ветра на панели и окнах, смахивание снега курсором мыши, отключаемые снежки и зверята.',
     language: 'rust',
     content: `use rand::Rng;
 use crate::config::AppConfig;
-use crate::monitors::MonitorOverlay;
+use crate::monitors::{MonitorOverlay, WindowTopEdge};
 
 pub struct Snowflake {
     pub x: f32,
@@ -623,10 +1018,131 @@ pub struct Snowflake {
     pub radius: f32,
     pub vy: f32,
     pub phase: f32,
+    pub tilt: f32,
+}
+
+pub struct SnowBurst {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub radius: f32,
+    pub life: f32,
+}
+
+pub struct SnowDriftSurface {
+    pub id: isize,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub max_height: f32,
+    pub bin_size: f32,
+    pub bins: Vec<f32>,
+}
+
+impl SnowDriftSurface {
+    pub fn new(id: isize, left: f32, top: f32, width: f32, max_height: f32, bin_size: f32) -> Self {
+        let count = ((width / bin_size).ceil() as usize).max(4);
+        Self {
+            id,
+            left,
+            top,
+            width,
+            max_height,
+            bin_size,
+            bins: vec![0.0; count],
+        }
+    }
+
+    pub fn deposit(&mut self, hit_x: f32, amount: f32, wind: f32) -> bool {
+        let rel = hit_x - self.left;
+        if rel < 0.0 || rel > self.width {
+            return false;
+        }
+        let bin = ((rel / self.bin_size) as usize).min(self.bins.len() - 1);
+        let norm_x = bin as f32 / (self.bins.len().saturating_sub(1).max(1) as f32);
+        let wind_bias = (1.0 + wind * (norm_x - 0.5) * 1.35).max(0.25);
+        let edge_taper = (norm_x * std::f32::consts::PI).sin() * 0.85 + 0.15;
+        let cap = self.max_height * wind_bias.min(1.25) * edge_taper;
+        if self.bins[bin] < cap {
+            self.bins[bin] = (self.bins[bin] + amount).min(cap);
+        }
+        true
+    }
+
+    pub fn relax(&mut self, wind: f32, dt: f32) {
+        let max_slope = 1.45;
+        for i in 0..self.bins.len().saturating_sub(1) {
+            let diff = self.bins[i] - self.bins[i + 1];
+            if diff.abs() > max_slope {
+                let transfer = (diff.abs() - max_slope) * 0.35;
+                if diff > 0.0 {
+                    self.bins[i] -= transfer;
+                    self.bins[i + 1] += transfer;
+                } else {
+                    self.bins[i] += transfer;
+                    self.bins[i + 1] -= transfer;
+                }
+            }
+        }
+        if wind.abs() > 0.25 && self.bins.len() > 2 {
+            let dir: isize = if wind > 0.0 { 1 } else { -1 };
+            for i in 1..self.bins.len() - 1 {
+                let next = (i as isize + dir) as usize;
+                if self.bins[i] > 2.0 {
+                    let creep = (self.bins[i] * 0.04).min(wind.abs() * dt * 1.6);
+                    self.bins[i] -= creep;
+                    self.bins[next] = (self.bins[next] + creep).min(self.max_height * 1.15);
+                }
+            }
+        }
+    }
+
+    pub fn sweep_with_cursor(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        vx: f32,
+        vy: f32,
+        bursts: &mut Vec<SnowBurst>,
+    ) {
+        let speed = (vx * vx + vy * vy).sqrt();
+        if speed < 1.5 {
+            return;
+        }
+        let radius = 26.0;
+        if cx < self.left - radius || cx > self.left + self.width + radius {
+            return;
+        }
+        if cy < self.top - self.max_height - 16.0 || cy > self.top + 18.0 {
+            return;
+        }
+        let mut rng = rand::thread_rng();
+        for (i, h) in self.bins.iter_mut().enumerate() {
+            let bx = self.left + (i as f32 + 0.5) * self.bin_size;
+            let dist = ((bx - cx).powi(2) + (self.top - *h * 0.5 - cy).powi(2)).sqrt();
+            if dist < radius && *h > 0.25 {
+                let falloff = 1.0 - dist / radius;
+                let carve = (*h * 0.55 * falloff).min(*h);
+                *h -= carve;
+                if carve > 0.35 && bursts.len() < 160 {
+                    bursts.push(SnowBurst {
+                        x: bx,
+                        y: self.top - *h,
+                        vx: vx * 7.5 + rng.gen_range(-55.0..55.0),
+                        vy: vy * 6.0 - rng.gen_range(30.0..95.0),
+                        radius: rng.gen_range(1.6..3.4),
+                        life: 0.75,
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub enum CritterKind {
     Fox,
+    Wolf,
     Bunny,
     Owl,
 }
@@ -645,6 +1161,7 @@ impl Critter {
     pub fn body_rgb(&self) -> (f32, f32, f32) {
         match self.kind {
             CritterKind::Fox => (0.88, 0.43, 0.21),
+            CritterKind::Wolf => (0.49, 0.55, 0.63),
             CritterKind::Bunny => (0.96, 0.97, 0.99),
             CritterKind::Owl => (0.85, 0.89, 0.94),
         }
@@ -677,9 +1194,66 @@ pub struct FrostSplat {
     pub life: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FablePhase {
+    Idle,
+    CrowArriving,
+    FoxSitting,
+    CrowCawing,
+    CheeseFalling,
+    FoxEating,
+    CrowDeparting,
+}
+
+pub struct FableState {
+    pub phase: FablePhase,
+    pub timer: f32,
+    pub cooldown: f32,
+    pub tree_x: f32,
+    pub crow_x: f32,
+    pub crow_y: f32,
+    pub has_cheese_in_beak: bool,
+    pub cheese_x: f32,
+    pub cheese_y: f32,
+    pub cheese_vy: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WbSceneMode {
+    Chase,
+    BurrowSnow,
+    TreeScare,
+    BunnyTease,
+    SnowballToss,
+    HowlChorus,
+    LeapfrogSlide,
+}
+
+pub struct WbSceneState {
+    pub mode: WbSceneMode,
+    pub timer: f32,
+    pub sub_phase: u8,
+    pub sub_timer: f32,
+    pub burrower_is_wolf: bool,
+    pub tree_jumper_is_wolf: bool,
+    pub snow_x: f32,
+    pub toy_ball_active: bool,
+    pub toy_ball_from_x: f32,
+    pub toy_ball_to_x: f32,
+    pub toy_ball_progress: f32,
+    pub guard_crow_active: bool,
+    pub guard_crow_x: f32,
+    pub guard_crow_y: f32,
+    pub wolf_burrowed: bool,
+    pub bunny_burrowed: bool,
+}
+
 pub struct FrameEvents {
     pub snowball_splat: bool,
     pub critter_chirp: bool,
+    pub crow_caw: bool,
+    pub cheese_eat: bool,
+    pub wolf_howl: bool,
 }
 
 pub struct WorldState {
@@ -689,7 +1263,12 @@ pub struct WorldState {
     pub min_y: f32,
     pub ground_y: f32,
     pub flakes: Vec<Snowflake>,
+    pub bursts: Vec<SnowBurst>,
+    pub taskbar_drift: SnowDriftSurface,
+    pub window_drifts: Vec<SnowDriftSurface>,
     pub critters: Vec<Critter>,
+    pub fable: FableState,
+    pub wb_scene: WbSceneState,
     pub snowballs: Vec<SnowballFlight>,
     pub splats: Vec<FrostSplat>,
     snowball_timer: f32,
@@ -701,28 +1280,32 @@ impl WorldState {
         let min_x = monitors.iter().map(|m| m.rect.left).min().unwrap_or(0) as f32;
         let max_x = monitors.iter().map(|m| m.rect.right).max().unwrap_or(1920) as f32;
         let min_y = monitors.iter().map(|m| m.rect.top).min().unwrap_or(0) as f32;
-        let ground_y = monitors
+        let taskbar_top = monitors
             .iter()
             .find(|m| m.is_primary)
-            .map(|m| m.taskbar_top as f32 - 14.0)
-            .unwrap_or(1026.0);
+            .map(|m| m.taskbar_top as f32)
+            .unwrap_or(1040.0);
+        let ground_y = taskbar_top - 14.0;
+        let tree_x = (min_x + (max_x - min_x) * 0.74).clamp(min_x + 240.0, max_x - 165.0);
 
-        let flakes = (0..120)
+        let flakes = (0..135)
             .map(|_| {
-                let z = rng.gen_range(0.3..1.0);
+                let z = rng.gen_range(0.25..1.0);
                 Snowflake {
                     x: rng.gen_range(min_x..max_x),
                     y: rng.gen_range(min_y..ground_y),
                     z,
-                    radius: 1.4 + z * 3.0,
-                    vy: 26.0 + z * 54.0,
+                    radius: 1.2 + z * 3.1,
+                    vy: 22.0 + z * 48.0,
                     phase: rng.gen_range(0.0..std::f32::consts::TAU),
+                    tilt: rng.gen_range(0.0..std::f32::consts::PI),
                 }
             })
             .collect();
 
         let critters = vec![
             Critter { kind: CritterKind::Fox, x: min_x + 240.0, y: ground_y, vx: 0.0, vy: 0.0, on_ground: true, cooldown: 0.0 },
+            Critter { kind: CritterKind::Wolf, x: max_x - 420.0, y: ground_y, vx: 0.0, vy: 0.0, on_ground: true, cooldown: 0.0 },
             Critter { kind: CritterKind::Bunny, x: min_x + 420.0, y: ground_y, vx: 0.0, vy: 0.0, on_ground: true, cooldown: 0.0 },
             Critter { kind: CritterKind::Owl, x: max_x - 280.0, y: min_y + 120.0, vx: 0.0, vy: 0.0, on_ground: false, cooldown: 0.0 },
         ];
@@ -734,11 +1317,65 @@ impl WorldState {
             min_y,
             ground_y,
             flakes,
+            bursts: Vec::new(),
+            taskbar_drift: SnowDriftSurface::new(0, min_x, taskbar_top, max_x - min_x, 14.0, 8.0),
+            window_drifts: Vec::new(),
             critters,
+            fable: FableState {
+                phase: FablePhase::Idle,
+                timer: 0.0,
+                cooldown: 4.5,
+                tree_x,
+                crow_x: max_x + 40.0,
+                crow_y: ground_y - 190.0,
+                has_cheese_in_beak: true,
+                cheese_x: 0.0,
+                cheese_y: 0.0,
+                cheese_vy: 0.0,
+            },
+            wb_scene: WbSceneState {
+                mode: WbSceneMode::Chase,
+                timer: 5.5,
+                sub_phase: 0,
+                sub_timer: 0.0,
+                burrower_is_wolf: false,
+                tree_jumper_is_wolf: false,
+                snow_x: min_x + 360.0,
+                toy_ball_active: false,
+                toy_ball_from_x: 0.0,
+                toy_ball_to_x: 0.0,
+                toy_ball_progress: 0.0,
+                guard_crow_active: false,
+                guard_crow_x: max_x + 40.0,
+                guard_crow_y: ground_y - 160.0,
+                wolf_burrowed: false,
+                bunny_burrowed: false,
+            },
             snowballs: Vec::new(),
             splats: Vec::new(),
             snowball_timer: 6.0,
         }
+    }
+
+    pub fn sync_window_surfaces(&mut self, windows: &[WindowTopEdge]) {
+        let mut next = Vec::with_capacity(windows.len());
+        for w in windows {
+            if let Some(mut existing) = self.window_drifts.iter().position(|s| s.id == w.id).map(|idx| self.window_drifts.swap_remove(idx)) {
+                if (existing.width - w.width).abs() < 8.0 {
+                    existing.left = w.left;
+                    existing.top = w.top;
+                    next.push(existing);
+                    continue;
+                }
+            }
+            next.push(SnowDriftSurface::new(w.id, w.left, w.top, w.width, 12.0, 8.0));
+        }
+        self.window_drifts = next;
+    }
+
+    pub fn clear_snowballs(&mut self) {
+        self.snowballs.clear();
+        self.splats.clear();
     }
 
     pub fn trigger_snowball(&mut self) {
@@ -753,19 +1390,59 @@ impl WorldState {
         });
     }
 
-    pub fn update(&mut self, dt: f32, cursor_x: f32, cursor_y: f32, cfg: &AppConfig) -> FrameEvents {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        cursor_x: f32,
+        cursor_y: f32,
+        cursor_vx: f32,
+        cursor_vy: f32,
+        cfg: &AppConfig,
+    ) -> FrameEvents {
         self.time += dt;
         let mut events = FrameEvents {
             snowball_splat: false,
             critter_chirp: false,
+            crow_caw: false,
+            cheese_eat: false,
+            wolf_howl: false,
         };
         let mut rng = rand::thread_rng();
+        let live_wind = cfg.wind_strength + (self.time * 0.55).sin() * 0.22;
+
+        if cfg.snow_accumulation {
+            self.taskbar_drift.sweep_with_cursor(cursor_x, cursor_y, cursor_vx, cursor_vy, &mut self.bursts);
+            self.taskbar_drift.relax(live_wind, dt);
+            for surf in &mut self.window_drifts {
+                surf.sweep_with_cursor(cursor_x, cursor_y, cursor_vx, cursor_vy, &mut self.bursts);
+                surf.relax(live_wind, dt);
+            }
+        }
 
         for f in &mut self.flakes {
             f.phase += dt * 1.5;
-            f.x += (f.phase.sin() * 14.0 * f.z + cfg.wind_strength * 48.0 * f.z) * dt;
+            f.tilt += dt * 1.2;
+            let flutter = f.phase.sin() * 15.0 * f.z + (f.phase * 0.6).cos() * 7.0 * f.z;
+            let prev_y = f.y;
+            f.x += (flutter + live_wind * 56.0 * f.z) * dt;
             f.y += f.vy * dt;
-            if f.y > self.ground_y + 18.0 {
+
+            let mut landed = false;
+            if cfg.snow_accumulation && f.z > 0.36 {
+                for surf in &mut self.window_drifts {
+                    if f.x >= surf.left && f.x <= surf.left + surf.width && prev_y <= surf.top + 3.0 && f.y >= surf.top - 2.0 {
+                        surf.deposit(f.x, 0.35 + f.radius * 0.12, live_wind);
+                        landed = true;
+                        break;
+                    }
+                }
+                if !landed && prev_y <= self.taskbar_drift.top + 3.0 && f.y >= self.taskbar_drift.top - 2.0 {
+                    self.taskbar_drift.deposit(f.x, 0.35 + f.radius * 0.12, live_wind);
+                    landed = true;
+                }
+            }
+
+            if landed || f.y > self.ground_y + 18.0 {
                 f.y = self.min_y - 6.0;
                 f.x = rng.gen_range(self.min_x..self.max_x);
             }
@@ -773,19 +1450,226 @@ impl WorldState {
             if f.x < self.min_x { f.x = self.max_x; }
         }
 
+        self.bursts.retain_mut(|b| {
+            b.life -= dt;
+            b.vy += 260.0 * dt;
+            b.x += b.vx * dt;
+            b.y += b.vy * dt;
+            b.life > 0.0
+        });
+
         if cfg.critters_enabled {
+            let cursor_in_zone = cursor_y >= self.ground_y - 175.0;
+            let fox_x = self.critters.iter().find(|c| matches!(c.kind, CritterKind::Fox)).map(|c| c.x).unwrap_or(self.fable.tree_x - 42.0);
+            let wolf_x = self.critters.iter().find(|c| matches!(c.kind, CritterKind::Wolf)).map(|c| c.x).unwrap_or(self.min_x + 200.0);
+            let bunny_x = self.critters.iter().find(|c| matches!(c.kind, CritterKind::Bunny)).map(|c| c.x).unwrap_or(self.min_x + 420.0);
+
+            let perch_x = self.fable.tree_x - 24.0;
+            let perch_y = self.ground_y - 115.0;
+            let sit_x = self.fable.tree_x - 42.0;
+
+            if cursor_in_zone && self.fable.phase != FablePhase::Idle && self.fable.phase != FablePhase::CrowDeparting {
+                self.fable.phase = FablePhase::CrowDeparting;
+                self.fable.timer = 0.0;
+            }
+
+            match self.fable.phase {
+                FablePhase::Idle => {
+                    if !cursor_in_zone {
+                        self.fable.cooldown -= dt;
+                        if self.fable.cooldown <= 0.0 {
+                            self.fable.phase = FablePhase::CrowArriving;
+                            self.fable.crow_x = self.max_x + 36.0;
+                            self.fable.crow_y = perch_y - 70.0;
+                            self.fable.has_cheese_in_beak = true;
+                            self.fable.timer = 0.0;
+                        }
+                    }
+                }
+                FablePhase::CrowArriving => {
+                    let dx = perch_x - self.fable.crow_x;
+                    let dy = perch_y - self.fable.crow_y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 180.0 * dt + 3.0 {
+                        self.fable.crow_x = perch_x;
+                        self.fable.crow_y = perch_y;
+                        self.fable.phase = FablePhase::FoxSitting;
+                        self.fable.timer = 0.0;
+                    } else {
+                        self.fable.crow_x += (dx / dist) * 180.0 * dt;
+                        self.fable.crow_y += (dy / dist) * 180.0 * dt;
+                    }
+                }
+                FablePhase::FoxSitting => {
+                    self.fable.timer += dt;
+                    if (fox_x - sit_x).abs() < 12.0 && self.fable.timer >= 1.5 {
+                        self.fable.phase = FablePhase::CrowCawing;
+                        self.fable.timer = 0.0;
+                        events.crow_caw = true;
+                    }
+                }
+                FablePhase::CrowCawing => {
+                    self.fable.timer += dt;
+                    if self.fable.timer >= 0.45 {
+                        self.fable.has_cheese_in_beak = false;
+                        self.fable.cheese_x = self.fable.crow_x - 14.0;
+                        self.fable.cheese_y = self.fable.crow_y + 2.0;
+                        self.fable.cheese_vy = 15.0;
+                        self.fable.phase = FablePhase::CheeseFalling;
+                        self.fable.timer = 0.0;
+                    }
+                }
+                FablePhase::CheeseFalling => {
+                    self.fable.cheese_vy += 420.0 * dt;
+                    self.fable.cheese_y += self.fable.cheese_vy * dt;
+                    self.fable.cheese_x += (fox_x + 14.0 - self.fable.cheese_x) * (dt * 4.5).min(1.0);
+                    if self.fable.cheese_y >= self.ground_y - 3.0 {
+                        self.fable.phase = FablePhase::FoxEating;
+                        self.fable.timer = 0.0;
+                        events.cheese_eat = true;
+                    }
+                }
+                FablePhase::FoxEating => {
+                    self.fable.timer += dt;
+                    if self.fable.timer >= 1.6 {
+                        self.fable.phase = FablePhase::CrowDeparting;
+                        self.fable.timer = 0.0;
+                    }
+                }
+                FablePhase::CrowDeparting => {
+                    self.fable.crow_x += 175.0 * dt;
+                    self.fable.crow_y -= 90.0 * dt;
+                    if self.fable.crow_x > self.max_x + 48.0 || self.fable.crow_y < self.min_y - 40.0 {
+                        self.fable.phase = FablePhase::Idle;
+                        self.fable.cooldown = 12.0;
+                    }
+                }
+            }
+
+            if !cursor_in_zone {
+                self.wb_scene.timer -= dt;
+                self.wb_scene.sub_timer += dt;
+                if self.wb_scene.timer <= 0.0 {
+                    let avg_snow = if self.taskbar_drift.bins.is_empty() {
+                        0.0
+                    } else {
+                        self.taskbar_drift.bins.iter().sum::<f32>() / self.taskbar_drift.bins.len() as f32
+                    };
+                    let mut choices = vec![
+                        WbSceneMode::Chase,
+                        WbSceneMode::BunnyTease,
+                        WbSceneMode::SnowballToss,
+                        WbSceneMode::HowlChorus,
+                        WbSceneMode::LeapfrogSlide,
+                    ];
+                    if cfg.snow_accumulation && avg_snow >= 2.2 {
+                        choices.push(WbSceneMode::BurrowSnow);
+                        choices.push(WbSceneMode::BurrowSnow);
+                    }
+                    if self.fable.phase == FablePhase::Idle {
+                        choices.push(WbSceneMode::TreeScare);
+                    }
+                    choices.retain(|m| *m != self.wb_scene.mode);
+                    let next_mode = choices[rng.gen_range(0..choices.len())];
+                    self.wb_scene.mode = next_mode;
+                    self.wb_scene.timer = rng.gen_range(5.5..8.5);
+                    self.wb_scene.sub_phase = 0;
+                    self.wb_scene.sub_timer = 0.0;
+                    self.wb_scene.burrower_is_wolf = rng.gen_bool(0.45);
+                    self.wb_scene.tree_jumper_is_wolf = rng.gen_bool(0.4);
+                    self.wb_scene.snow_x = rng.gen_range((self.min_x + 180.0)..(self.max_x - 240.0).max(self.min_x + 220.0));
+                    self.wb_scene.toy_ball_active = false;
+                    self.wb_scene.guard_crow_active = false;
+                    self.wb_scene.wolf_burrowed = false;
+                    self.wb_scene.bunny_burrowed = false;
+                    if next_mode == WbSceneMode::HowlChorus {
+                        events.wolf_howl = true;
+                    }
+                }
+
+                if self.wb_scene.mode == WbSceneMode::SnowballToss {
+                    if !self.wb_scene.toy_ball_active && (wolf_x - bunny_x).abs() < 260.0 && self.wb_scene.sub_timer >= 0.8 {
+                        self.wb_scene.toy_ball_active = true;
+                        let wolf_throws = self.wb_scene.sub_phase % 2 == 0;
+                        self.wb_scene.toy_ball_from_x = if wolf_throws { wolf_x } else { bunny_x };
+                        self.wb_scene.toy_ball_to_x = if wolf_throws { bunny_x } else { wolf_x };
+                        self.wb_scene.toy_ball_progress = 0.0;
+                        self.wb_scene.sub_timer = 0.0;
+                    } else if self.wb_scene.toy_ball_active {
+                        self.wb_scene.toy_ball_progress += dt * 1.4;
+                        if self.wb_scene.toy_ball_progress >= 1.0 {
+                            self.wb_scene.toy_ball_active = false;
+                            self.wb_scene.sub_phase = self.wb_scene.sub_phase.wrapping_add(1);
+                            self.wb_scene.sub_timer = 0.0;
+                        }
+                    }
+                }
+
+                if self.wb_scene.mode == WbSceneMode::TreeScare {
+                    let perch_y = self.ground_y - 108.0;
+                    if self.wb_scene.sub_phase == 1 {
+                        self.wb_scene.guard_crow_active = true;
+                        let target_x = self.fable.tree_x - 24.0;
+                        let dx = target_x - self.wb_scene.guard_crow_x;
+                        let dy = (perch_y - 16.0) - self.wb_scene.guard_crow_y;
+                        let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                        if dist < 14.0 {
+                            self.wb_scene.sub_phase = 2;
+                            self.wb_scene.sub_timer = 0.0;
+                            events.crow_caw = true;
+                        } else {
+                            self.wb_scene.guard_crow_x += (dx / dist) * 235.0 * dt;
+                            self.wb_scene.guard_crow_y += (dy / dist) * 235.0 * dt;
+                        }
+                    } else if self.wb_scene.sub_phase >= 2 {
+                        self.wb_scene.guard_crow_x += 185.0 * dt;
+                        self.wb_scene.guard_crow_y -= 95.0 * dt;
+                        if self.wb_scene.guard_crow_x > self.max_x + 48.0 {
+                            self.wb_scene.guard_crow_active = false;
+                        }
+                    } else {
+                        self.wb_scene.guard_crow_x = self.max_x + 36.0;
+                        self.wb_scene.guard_crow_y = perch_y - 72.0;
+                    }
+                }
+            } else {
+                self.wb_scene.wolf_burrowed = false;
+                self.wb_scene.bunny_burrowed = false;
+                self.wb_scene.toy_ball_active = false;
+                self.wb_scene.guard_crow_active = false;
+            }
+
+            let wb_mode = self.wb_scene.mode;
+            let mut wolf_burrowed_next = self.wb_scene.wolf_burrowed;
+            let mut bunny_burrowed_next = self.wb_scene.bunny_burrowed;
+            let mut next_sub_phase = self.wb_scene.sub_phase;
+            let mut reset_sub_timer = false;
+
             for c in &mut self.critters {
                 c.cooldown = (c.cooldown - dt).max(0.0);
-                let dx = cursor_x - c.x;
                 match c.kind {
                     CritterKind::Fox => {
-                        if dx.abs() > 28.0 {
-                            c.vx += (dx.signum() * 190.0 - c.vx) * (dt * 5.0).min(1.0);
-                        } else if c.on_ground && c.cooldown <= 0.0 && cursor_y < self.ground_y - 25.0 {
-                            c.vy = -240.0;
-                            c.on_ground = false;
-                            c.cooldown = 2.0;
-                            events.critter_chirp = true;
+                        if cursor_in_zone {
+                            let dx = cursor_x - c.x;
+                            if dx.abs() > 30.0 {
+                                c.vx += (dx.signum() * 190.0 - c.vx) * (dt * 5.0).min(1.0);
+                            } else if c.on_ground && c.cooldown <= 0.0 && cursor_y < self.ground_y - 25.0 {
+                                c.vy = -245.0;
+                                c.on_ground = false;
+                                c.cooldown = 2.0;
+                                events.critter_chirp = true;
+                            }
+                        } else if !matches!(self.fable.phase, FablePhase::Idle | FablePhase::CrowDeparting) {
+                            let to_tree = sit_x - c.x;
+                            if to_tree.abs() > 9.0 {
+                                c.vx += (to_tree.signum() * 135.0 - c.vx) * (dt * 6.5).min(1.0);
+                            } else {
+                                c.vx *= 0.65;
+                            }
+                        } else {
+                            if c.vx.abs() < 15.0 { c.vx = 58.0; }
+                            if c.x < self.min_x + 90.0 { c.vx = 58.0; }
+                            if c.x > self.max_x - 100.0 { c.vx = -58.0; }
                         }
                         c.x = (c.x + c.vx * dt).clamp(self.min_x + 40.0, self.max_x - 40.0);
                         if !c.on_ground {
@@ -798,14 +1682,258 @@ impl WorldState {
                             }
                         }
                     }
-                    CritterKind::Bunny => {
-                        if c.on_ground && c.cooldown <= 0.0 && dx.abs() > 36.0 {
-                            c.vx = dx.signum() * 120.0;
-                            c.vy = -165.0;
-                            c.on_ground = false;
-                            c.cooldown = 0.7;
+                    CritterKind::Wolf => {
+                        if cursor_in_zone {
+                            wolf_burrowed_next = false;
+                            let dx = cursor_x - c.x;
+                            if dx.abs() > 26.0 {
+                                c.vx += (dx.signum() * 215.0 - c.vx) * (dt * 5.0).min(1.0);
+                            } else if c.on_ground && c.cooldown <= 0.0 {
+                                c.vy = -195.0;
+                                c.on_ground = false;
+                                c.cooldown = 1.9;
+                                events.critter_chirp = true;
+                            }
+                        } else {
+                            match wb_mode {
+                                WbSceneMode::Chase => {
+                                    wolf_burrowed_next = false;
+                                    let dx = bunny_x - c.x;
+                                    if dx.abs() > 24.0 {
+                                        c.vx += (dx.signum() * 195.0 - c.vx) * (dt * 5.0).min(1.0);
+                                    } else if c.on_ground && c.cooldown <= 0.0 {
+                                        c.vy = -180.0;
+                                        c.on_ground = false;
+                                        c.cooldown = 1.8;
+                                    }
+                                }
+                                WbSceneMode::BurrowSnow => {
+                                    if self.wb_scene.burrower_is_wolf {
+                                        let to_snow = self.wb_scene.snow_x - c.x;
+                                        if self.wb_scene.sub_phase == 0 {
+                                            if to_snow.abs() > 16.0 {
+                                                c.vx = to_snow.signum() * 145.0;
+                                            } else {
+                                                c.vx = 0.0;
+                                                c.vy = -165.0;
+                                                c.on_ground = false;
+                                                next_sub_phase = 1;
+                                                reset_sub_timer = true;
+                                            }
+                                        } else if self.wb_scene.sub_phase == 1 && c.on_ground {
+                                            wolf_burrowed_next = true;
+                                            c.vx = 0.0;
+                                            if self.wb_scene.sub_timer > 3.0 {
+                                                wolf_burrowed_next = false;
+                                                next_sub_phase = 2;
+                                                reset_sub_timer = true;
+                                                c.vy = -215.0;
+                                                c.on_ground = false;
+                                            }
+                                        }
+                                    } else {
+                                        wolf_burrowed_next = false;
+                                        let to_look = (bunny_x - 44.0) - c.x;
+                                        c.vx = if to_look.abs() > 14.0 { to_look.signum() * 120.0 } else { 0.0 };
+                                    }
+                                }
+                                WbSceneMode::TreeScare => {
+                                    if self.wb_scene.tree_jumper_is_wolf {
+                                        let launch_x = self.fable.tree_x - 58.0;
+                                        if self.wb_scene.sub_phase == 0 {
+                                            let dx = launch_x - c.x;
+                                            if dx.abs() > 14.0 {
+                                                c.vx = dx.signum() * 150.0;
+                                            } else {
+                                                c.vx = 48.0;
+                                                c.vy = -315.0;
+                                                c.on_ground = false;
+                                                next_sub_phase = 1;
+                                                reset_sub_timer = true;
+                                            }
+                                        } else if self.wb_scene.sub_phase == 1 {
+                                            c.x += ((self.fable.tree_x - 16.0) - c.x) * (dt * 6.0).min(1.0);
+                                            c.y += ((self.ground_y - 104.0) - c.y) * (dt * 6.0).min(1.0);
+                                            c.vx = 0.0;
+                                            c.vy = 0.0;
+                                            c.on_ground = false;
+                                        } else {
+                                            c.vx = -175.0;
+                                        }
+                                    } else {
+                                        let dx = (self.fable.tree_x - 62.0) - c.x;
+                                        c.vx = if dx.abs() > 16.0 { dx.signum() * 120.0 } else { 0.0 };
+                                    }
+                                }
+                                WbSceneMode::BunnyTease => {
+                                    let dx = bunny_x - c.x;
+                                    if self.wb_scene.sub_phase == 0 {
+                                        c.vx = dx.signum() * 210.0;
+                                        if dx.abs() < 64.0 && c.on_ground {
+                                            c.vy = -195.0;
+                                            c.on_ground = false;
+                                            next_sub_phase = 1;
+                                            reset_sub_timer = true;
+                                        }
+                                    } else {
+                                        c.vx = 0.0;
+                                    }
+                                }
+                                WbSceneMode::SnowballToss => {
+                                    let spot = self.fable.tree_x - 220.0;
+                                    let dx = spot - c.x;
+                                    c.vx = if dx.abs() > 14.0 { dx.signum() * 130.0 } else { 0.0 };
+                                }
+                                WbSceneMode::HowlChorus => {
+                                    let spot = self.fable.tree_x - 145.0;
+                                    let dx = spot - c.x;
+                                    c.vx = if dx.abs() > 14.0 { dx.signum() * 120.0 } else { 0.0 };
+                                }
+                                WbSceneMode::LeapfrogSlide => {
+                                    let dx = (bunny_x - 30.0) - c.x;
+                                    c.vx = if dx.abs() > 16.0 { dx.signum() * 125.0 } else { 0.0 };
+                                }
+                            }
                         }
-                        if !c.on_ground {
+                        c.x = (c.x + c.vx * dt).clamp(self.min_x + 40.0, self.max_x - 40.0);
+                        if !c.on_ground && !(wb_mode == WbSceneMode::TreeScare && self.wb_scene.tree_jumper_is_wolf && self.wb_scene.sub_phase == 1) {
+                            c.vy += 650.0 * dt;
+                            c.y += c.vy * dt;
+                            if c.y >= self.ground_y {
+                                c.y = self.ground_y;
+                                c.vy = 0.0;
+                                c.on_ground = true;
+                            }
+                        }
+                    }
+                    CritterKind::Bunny => {
+                        if cursor_in_zone {
+                            bunny_burrowed_next = false;
+                            let dx = cursor_x - c.x;
+                            if c.on_ground && c.cooldown <= 0.0 && dx.abs() > 36.0 {
+                                c.vx = dx.signum() * 120.0;
+                                c.vy = -165.0;
+                                c.on_ground = false;
+                                c.cooldown = 0.7;
+                            }
+                        } else {
+                            match wb_mode {
+                                WbSceneMode::Chase => {
+                                    bunny_burrowed_next = false;
+                                    if c.on_ground && c.cooldown <= 0.0 {
+                                        let away = c.x - wolf_x;
+                                        let mut flee_dir = if away >= 0.0 { 1.0 } else { -1.0 };
+                                        if (c.x < self.min_x + 120.0 && flee_dir < 0.0) || (c.x > self.max_x - 120.0 && flee_dir > 0.0) {
+                                            flee_dir = -flee_dir;
+                                        }
+                                        c.vx = flee_dir * 165.0;
+                                        c.vy = -175.0;
+                                        c.on_ground = false;
+                                        c.cooldown = 0.35;
+                                    }
+                                }
+                                WbSceneMode::BurrowSnow => {
+                                    if !self.wb_scene.burrower_is_wolf {
+                                        let to_snow = self.wb_scene.snow_x - c.x;
+                                        if self.wb_scene.sub_phase == 0 {
+                                            if to_snow.abs() > 16.0 && c.on_ground {
+                                                c.vx = to_snow.signum() * 155.0;
+                                                c.vy = -155.0;
+                                                c.on_ground = false;
+                                            } else if to_snow.abs() <= 16.0 {
+                                                c.vx = 0.0;
+                                                c.vy = -175.0;
+                                                c.on_ground = false;
+                                                next_sub_phase = 1;
+                                                reset_sub_timer = true;
+                                            }
+                                        } else if self.wb_scene.sub_phase == 1 && c.on_ground {
+                                            bunny_burrowed_next = true;
+                                            c.vx = 0.0;
+                                            if self.wb_scene.sub_timer > 3.0 {
+                                                bunny_burrowed_next = false;
+                                                next_sub_phase = 2;
+                                                reset_sub_timer = true;
+                                                c.vy = -225.0;
+                                                c.on_ground = false;
+                                            }
+                                        }
+                                    } else {
+                                        bunny_burrowed_next = false;
+                                        c.vx = 0.0;
+                                    }
+                                }
+                                WbSceneMode::TreeScare => {
+                                    if !self.wb_scene.tree_jumper_is_wolf {
+                                        let launch_x = self.fable.tree_x - 52.0;
+                                        if self.wb_scene.sub_phase == 0 {
+                                            let dx = launch_x - c.x;
+                                            if dx.abs() > 14.0 && c.on_ground {
+                                                c.vx = dx.signum() * 140.0;
+                                                c.vy = -155.0;
+                                                c.on_ground = false;
+                                            } else if dx.abs() <= 14.0 {
+                                                c.vx = 40.0;
+                                                c.vy = -325.0;
+                                                c.on_ground = false;
+                                                next_sub_phase = 1;
+                                                reset_sub_timer = true;
+                                            }
+                                        } else if self.wb_scene.sub_phase == 1 {
+                                            c.x += ((self.fable.tree_x - 16.0) - c.x) * (dt * 6.0).min(1.0);
+                                            c.y += ((self.ground_y - 104.0) - c.y) * (dt * 6.0).min(1.0);
+                                            c.vx = 0.0;
+                                            c.vy = 0.0;
+                                            c.on_ground = false;
+                                        } else if c.on_ground && c.cooldown <= 0.0 {
+                                            c.vx = -175.0;
+                                            c.vy = -165.0;
+                                            c.on_ground = false;
+                                            c.cooldown = 0.4;
+                                        }
+                                    } else {
+                                        c.vx = 0.0;
+                                    }
+                                }
+                                WbSceneMode::BunnyTease => {
+                                    if self.wb_scene.sub_phase == 1 && (c.x - wolf_x).abs() < 64.0 && c.on_ground {
+                                        c.vx = (c.x - wolf_x).signum() * 150.0;
+                                        c.vy = -210.0;
+                                        c.on_ground = false;
+                                    } else {
+                                        c.vx = 0.0;
+                                    }
+                                }
+                                WbSceneMode::SnowballToss => {
+                                    let spot = self.fable.tree_x - 95.0;
+                                    let dx = spot - c.x;
+                                    if dx.abs() > 14.0 && c.on_ground {
+                                        c.vx = dx.signum() * 125.0;
+                                        c.vy = -140.0;
+                                        c.on_ground = false;
+                                    }
+                                }
+                                WbSceneMode::HowlChorus => {
+                                    let spot = self.fable.tree_x - 95.0;
+                                    let dx = spot - c.x;
+                                    if dx.abs() > 14.0 && c.on_ground {
+                                        c.vx = dx.signum() * 120.0;
+                                        c.vy = -135.0;
+                                        c.on_ground = false;
+                                    }
+                                }
+                                WbSceneMode::LeapfrogSlide => {
+                                    if c.on_ground && c.cooldown <= 0.0 {
+                                        let dir = if wolf_x >= c.x { 1.0 } else { -1.0 };
+                                        c.vx = dir * 215.0;
+                                        c.vy = -245.0;
+                                        c.on_ground = false;
+                                        c.cooldown = 1.6;
+                                    }
+                                }
+                            }
+                        }
+                        if !c.on_ground && !(wb_mode == WbSceneMode::TreeScare && !self.wb_scene.tree_jumper_is_wolf && self.wb_scene.sub_phase == 1) {
                             c.x = (c.x + c.vx * dt).clamp(self.min_x + 40.0, self.max_x - 40.0);
                             c.vy += 620.0 * dt;
                             c.y += c.vy * dt;
@@ -818,8 +1946,8 @@ impl WorldState {
                         }
                     }
                     CritterKind::Owl => {
-                        let tx = cursor_x + (self.time * 1.8).sin() * 64.0;
-                        let ty = (cursor_y - 48.0).clamp(self.min_y + 30.0, self.ground_y - 48.0);
+                        let tx = if cursor_in_zone { cursor_x + (self.time * 1.8).sin() * 64.0 } else { (self.min_x + self.max_x) * 0.45 };
+                        let ty = if cursor_in_zone { (cursor_y - 48.0).clamp(self.min_y + 30.0, self.ground_y - 48.0) } else { self.min_y + 72.0 };
                         c.vx = (c.vx + (tx - c.x) * 2.4 * dt) * 0.92;
                         c.vy = (c.vy + (ty - c.y) * 2.4 * dt) * 0.92;
                         c.x += c.vx * dt;
@@ -827,34 +1955,40 @@ impl WorldState {
                     }
                 }
             }
+            self.wb_scene.wolf_burrowed = wolf_burrowed_next;
+            self.wb_scene.bunny_burrowed = bunny_burrowed_next;
+            self.wb_scene.sub_phase = next_sub_phase;
+            if reset_sub_timer {
+                self.wb_scene.sub_timer = 0.0;
+            }
         }
 
-        if cfg.snowmen_enabled {
+        if cfg.snowmen_enabled && cfg.snowballs_enabled {
             self.snowball_timer -= dt;
             if self.snowball_timer <= 0.0 {
                 self.snowball_timer = rng.gen_range(5.0..10.0);
                 self.trigger_snowball();
             }
-        }
 
-        let mut landed = Vec::new();
-        self.snowballs.retain_mut(|sb| {
-            sb.progress += dt * 1.45;
-            if sb.progress >= 1.0 {
-                landed.push((sb.target_x, sb.target_y));
-                false
-            } else {
-                true
+            let mut landed = Vec::new();
+            self.snowballs.retain_mut(|sb| {
+                sb.progress += dt * 1.45;
+                if sb.progress >= 1.0 {
+                    landed.push((sb.target_x, sb.target_y));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (x, y) in landed {
+                events.snowball_splat = true;
+                self.splats.push(FrostSplat { x, y, radius: 34.0, life: 6.5 });
             }
-        });
-        for (x, y) in landed {
-            events.snowball_splat = true;
-            self.splats.push(FrostSplat { x, y, radius: 34.0, life: 6.5 });
+            self.splats.retain_mut(|sp| {
+                sp.life -= dt;
+                sp.life > 0.0
+            });
         }
-        self.splats.retain_mut(|sp| {
-            sp.life -= dt;
-            sp.life > 0.0
-        });
 
         events
     }
@@ -864,7 +1998,7 @@ impl WorldState {
   {
     path: 'src/tray.rs',
     title: 'src/tray.rs',
-    summary: 'Иконка и контекстное меню в статусбаре (System Tray) Windows 10 для быстрого доступа ко всем функциям.',
+    summary: 'Меню в статусбаре (System Tray) Windows 10 с отдельным включением/отключением снежков и всех функций.',
     language: 'rust',
     content: `use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -876,6 +2010,8 @@ pub enum TrayCommand {
     SetTheme(ThemeId),
     ToggleGarlands,
     ToggleCritters,
+    ToggleSnowmen,
+    ToggleSnowballs,
     ThrowSnowballNow,
     ToggleSound,
     SetFpsCap(u32),
@@ -888,6 +2024,8 @@ pub struct TrayController {
     id_toggle: String,
     id_garlands: String,
     id_critters: String,
+    id_toggle_snowmen: String,
+    id_toggle_snowballs: String,
     id_snowball: String,
     id_sound: String,
     id_fps30: String,
@@ -904,7 +2042,9 @@ impl TrayController {
     pub fn new(cfg: &AppConfig) -> Self {
         let menu = Menu::new();
         let toggle = MenuItem::new("Вкл / Пауза сказки", true, None);
-        let snowball = MenuItem::new("Бросить снежок в экран", true, None);
+        let toggle_snowmen = MenuItem::new("Снеговики: Вкл / Выкл", true, None);
+        let toggle_snowballs = MenuItem::new("Снежки в экран: Вкл / Выкл", true, None);
+        let snowball = MenuItem::new("Бросить снежок в экран сейчас", true, None);
         let garlands = MenuItem::new("Гирлянды на панели задач", true, None);
         let critters = MenuItem::new("Зверята у курсора", true, None);
         let sound = MenuItem::new("Звуковые эффекты", true, None);
@@ -925,6 +2065,8 @@ impl TrayController {
 
         let _ = menu.append_items(&[
             &toggle,
+            &toggle_snowmen,
+            &toggle_snowballs,
             &snowball,
             &PredefinedMenuItem::separator(),
             &garlands,
@@ -937,7 +2079,6 @@ impl TrayController {
             &quit,
         ]);
 
-        // 16x16 procedural crisp snowflake RGBA tray icon
         let mut rgba = vec![0u8; 16 * 16 * 4];
         for y in 0..16 {
             for x in 0..16 {
@@ -969,6 +2110,8 @@ impl TrayController {
             id_toggle: toggle.id().0.clone(),
             id_garlands: garlands.id().0.clone(),
             id_critters: critters.id().0.clone(),
+            id_toggle_snowmen: toggle_snowmen.id().0.clone(),
+            id_toggle_snowballs: toggle_snowballs.id().0.clone(),
             id_snowball: snowball.id().0.clone(),
             id_sound: sound.id().0.clone(),
             id_fps30: fps30.id().0.clone(),
@@ -988,6 +2131,10 @@ impl TrayController {
             let id = &ev.id.0;
             if id == &self.id_toggle {
                 cmds.push(TrayCommand::ToggleEnabled);
+            } else if id == &self.id_toggle_snowmen {
+                cmds.push(TrayCommand::ToggleSnowmen);
+            } else if id == &self.id_toggle_snowballs {
+                cmds.push(TrayCommand::ToggleSnowballs);
             } else if id == &self.id_snowball {
                 cmds.push(TrayCommand::ThrowSnowballNow);
             } else if id == &self.id_garlands {
@@ -1096,13 +2243,38 @@ impl FestiveAudio {
             }
         }
     }
+
+    pub fn play_caw(&self, enabled: bool, volume: f32) {
+        if !enabled { return; }
+        if let Some(handle) = &self.handle {
+            if let Ok(sink) = Sink::try_new(handle) {
+                sink.set_volume(volume * 0.22);
+                sink.append(SineWave::new(420.0).take_duration(Duration::from_millis(140)));
+                sink.append(SineWave::new(340.0).take_duration(Duration::from_millis(160)));
+                sink.detach();
+            }
+        }
+    }
+
+    pub fn play_howl(&self, enabled: bool, volume: f32) {
+        if !enabled { return; }
+        if let Some(handle) = &self.handle {
+            if let Ok(sink) = Sink::try_new(handle) {
+                sink.set_volume(volume * 0.16);
+                sink.append(SineWave::new(240.0).take_duration(Duration::from_millis(160)).fade_in(Duration::from_millis(30)));
+                sink.append(SineWave::new(385.0).take_duration(Duration::from_millis(240)));
+                sink.append(SineWave::new(325.0).take_duration(Duration::from_millis(220)));
+                sink.detach();
+            }
+        }
+    }
 }
 `,
   },
   {
     path: 'src/config.rs',
     title: 'src/config.rs',
-    summary: 'Темы оформления, сохранение настроек в %APPDATA% и запись автозапуска в реестре Windows 10.',
+    summary: 'Настройки (включая отключение снежков и сугробов на окнах), сохранение в %APPDATA% и автозапуск Windows 10.',
     language: 'rust',
     content: `use std::fs;
 use std::path::PathBuf;
@@ -1157,9 +2329,11 @@ pub struct AppConfig {
     pub enabled: bool,
     pub theme: ThemeId,
     pub wind_strength: f32,
+    pub snow_accumulation: bool,
     pub garlands_enabled: bool,
     pub critters_enabled: bool,
     pub snowmen_enabled: bool,
+    pub snowballs_enabled: bool,
     pub sound_enabled: bool,
     pub sound_volume: f32,
     pub fps_cap: u32,
@@ -1173,9 +2347,11 @@ impl Default for AppConfig {
             enabled: true,
             theme: ThemeId::FrostyMidnight,
             wind_strength: 0.25,
+            snow_accumulation: true,
             garlands_enabled: true,
             critters_enabled: true,
             snowmen_enabled: true,
+            snowballs_enabled: true,
             sound_enabled: true,
             sound_volume: 0.55,
             fps_cap: 60,
@@ -1246,13 +2422,12 @@ pub fn set_windows_autostart(enable: bool) {
     language: 'markdown',
     content: `# Новогодняя сказка — Windows 10 Native Rust Overlay
 
-Локальное desktop-приложение на Rust для Windows 10, превращающее рабочий стол в живую зимнюю сказку с минимальной нагрузкой на процессор (~0.5–1.5% CPU благодаря Direct3D11 + Direct2D + DirectComposition).
+Локальное desktop-приложение на Rust для Windows 10, работающее **поверх вашего существующего рабочего стола и открытых окон** с минимальной нагрузкой (~0.5–1.5% CPU благодаря Direct3D11 + Direct2D + DirectComposition).
 
 ## Возможности
-- Прозрачный клик-сквозной оверлей (\`WS_EX_LAYERED | WS_EX_TRANSPARENT\`) — не мешает работе с окнами и играми.
-- Поддержка нескольких мониторов (\`EnumDisplayMonitors\`) и точное определение панели задач (\`SHAppBarMessage\`).
-- Падающий снег, мерцающие гирлянды на панели задач, игривые зверята у курсора (\`GetCursorPos\`) и снежки в экран.
-- Управление из статусбара (System Tray) и автопауза при запуске полноэкранных приложений (\`SHQueryUserNotificationState\`).
+- Прозрачный клик-сквозной оверлей (\`WS_EX_LAYERED | WS_EX_TRANSPARENT\`) прямо на вашем текущем экране Windows 10.
+- Неравномерное накопление снега от ветра на панели задач и верхних краях открытых окон (\`EnumWindows\` + \`DwmGetWindowAttribute\`), а также смахивание сугробов движением мыши.
+- Отключаемые снежки в экран, мерцающие гирлянды, игривые зверята у курсора, поддержка нескольких мониторов и управление из статусбара (System Tray).
 
 ## Сборка на Windows 10
 1. Установите Rust: https://rustup.rs/ (цель \`x86_64-pc-windows-msvc\`).
@@ -1265,7 +2440,6 @@ pub fn set_windows_autostart(enable: bool) {
    \`\`\`powershell
    .\\target\\release\\novogodnyaya-skazka.exe
    \`\`\`
-Иконка снежинки появится в области уведомлений (статусбаре) справа внизу экрана.
 `,
   },
 ];

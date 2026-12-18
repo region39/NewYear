@@ -112,11 +112,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   crittersEnabled: true,
   activeCritters: {
     fox: true,
+    wolf: true,
     bunny: true,
     owl: true,
   },
   critterPlayfulness: 0.85,
   snowmenEnabled: true,
+  snowballsEnabled: true,
   snowballFrequency: 'normal',
   soundEnabled: true,
   soundVolume: 0.55,
@@ -124,4 +126,5 @@ export const DEFAULT_SETTINGS: AppSettings = {
   fpsCap: 60,
   lowCpuIdlePause: true,
   showDesktopWindow: true,
+  customWallpaperUrl: null,
 };
