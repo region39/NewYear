@@ -1,0 +1,8 @@
+{
+  "name": "Новогодняя сказка — Win10 Rust Desktop Studio",
+  "description": "Локальное Windows 10 приложение на Rust и интерактивная студия зимней сказки: падающий снег, гирлянды на панели задач, игривые зверята, снежки в экран и управление из статусбара.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
