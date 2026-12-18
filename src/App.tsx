@@ -42,6 +42,17 @@ export default function App() {
     estimatedCpuPercent: 0.9,
   });
 
+  const isOverlay =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('overlay') === '1';
+
+  useEffect(() => {
+    if (!isOverlay) return;
+    document.documentElement.style.background = 'transparent';
+    document.body.style.background = 'transparent';
+    document.body.classList.remove('bg-[#09111e]');
+  }, [isOverlay]);
+
   useEffect(() => {
     festiveAudio.setConfig(settings.soundEnabled, settings.soundVolume);
     try {
@@ -50,7 +61,63 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [settings]);
+    if (isOverlay && window.electronOverlay) {
+      window.electronOverlay.sendState(settings);
+    }
+  }, [settings, isOverlay]);
+
+  useEffect(() => {
+    if (!isOverlay || !window.electronOverlay) return;
+    window.electronOverlay.onCommand((cmd) => {
+      switch (cmd.type) {
+        case 'toggleEnabled':
+          setSettings((p) => ({ ...p, enabled: !p.enabled }));
+          break;
+        case 'toggleSnowCaps':
+          setSettings((p) => ({ ...p, snowCapsOnIcons: !p.snowCapsOnIcons }));
+          break;
+        case 'toggleGarlands':
+          setSettings((p) => ({ ...p, garlandsEnabled: !p.garlandsEnabled }));
+          break;
+        case 'toggleCritters':
+          setSettings((p) => ({ ...p, crittersEnabled: !p.crittersEnabled }));
+          break;
+        case 'toggleSnowmen':
+          setSettings((p) => ({ ...p, snowmenEnabled: !p.snowmenEnabled }));
+          break;
+        case 'toggleSnowballs':
+          setSettings((p) => ({ ...p, snowballsEnabled: !p.snowballsEnabled }));
+          break;
+        case 'toggleSound':
+          setSettings((p) => ({ ...p, soundEnabled: !p.soundEnabled }));
+          break;
+        case 'setTheme':
+          if (typeof cmd.value === 'string') {
+            setSettings((p) => ({ ...p, themeId: cmd.value as AppSettings['themeId'] }));
+          }
+          break;
+        case 'setFpsCap':
+          if (cmd.value === 30 || cmd.value === 60) {
+            setSettings((p) => ({ ...p, fpsCap: cmd.value as 30 | 60 }));
+          }
+          break;
+        case 'throwSnowball':
+          festiveAudio.unlock();
+          setSnowballSignal((n) => n + 1);
+          break;
+        case 'clearDrifts':
+          festiveAudio.unlock();
+          festiveAudio.playChime(3);
+          setClearDriftsSignal((n) => n + 1);
+          break;
+        case 'burst':
+          festiveAudio.unlock();
+          festiveAudio.playSleighBells();
+          setBurstSignal((n) => n + 1);
+          break;
+      }
+    });
+  }, [isOverlay]);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -71,6 +138,23 @@ export default function App() {
   };
 
   const theme = THEMES[settings.themeId];
+
+  if (isOverlay) {
+    return (
+      <Win10DesktopStage
+        settings={settings}
+        onUpdate={updateSettings}
+        snowballSignal={snowballSignal}
+        burstSignal={burstSignal}
+        clearDriftsSignal={clearDriftsSignal}
+        onClearDrifts={() => setClearDriftsSignal((n) => n + 1)}
+        onStatsUpdate={handleStatsUpdate}
+        trayOpen={trayOpen}
+        setTrayOpen={setTrayOpen}
+        overlayMode
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#09111e] text-slate-100">

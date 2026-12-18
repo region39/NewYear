@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Фразы снеговика</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 18px;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #0d1728;
+      color: #e2e8f0;
+    }
+    h2 { margin: 0 0 6px; font-size: 16px; color: #fde68a; }
+    p { margin: 0 0 12px; font-size: 12px; color: #94a3b8; }
+    label { display: block; font-size: 12px; margin-bottom: 6px; color: #cbd5e1; }
+    select, textarea {
+      width: 100%;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      background: #09111e;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 13px;
+      padding: 8px 10px;
+      outline: none;
+    }
+    select:focus, textarea:focus { border-color: #fbbf24; }
+    textarea { min-height: 180px; resize: vertical; line-height: 1.5; margin-bottom: 14px; }
+    .row { margin-bottom: 14px; }
+    .actions { display: flex; justify-content: flex-end; gap: 8px; }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-save { background: #fbbf24; color: #0f172a; }
+    .btn-save:hover { background: #fcd34d; }
+    .btn-cancel { background: #1e293b; color: #e2e8f0; }
+    .btn-cancel:hover { background: #334155; }
+  </style>
+</head>
+<body>
+  <h2>Фразы снеговика</h2>
+  <p>Каждая фраза с новой строки. Сохраняется автоматически для оверлея.</p>
+  <div class="row">
+    <label for="freq">Частота смены фраз</label>
+    <select id="freq">
+      <option value="often">Часто (каждые 5–9 сек)</option>
+      <option value="normal">Обычно (каждые 12–20 сек)</option>
+      <option value="rare">Редко (каждые 25–40 сек)</option>
+      <option value="off">Выкл (снеговик молчит)</option>
+    </select>
+  </div>
+  <label for="phrases">Список фраз</label>
+  <textarea id="phrases"></textarea>
+  <div class="actions">
+    <button class="btn-cancel" id="cancelBtn">Закрыть</button>
+    <button class="btn-save" id="saveBtn">Сохранить</button>
+  </div>
+  <script>
+    const freqEl = document.getElementById('freq');
+    const phrasesEl = document.getElementById('phrases');
+    window.phrasesApi.load().then((cfg) => {
+      freqEl.value = cfg.freq || 'normal';
+      phrasesEl.value = (cfg.phrases || []).join('\n');
+    });
+    document.getElementById('saveBtn').addEventListener('click', async () => {
+      const phrases = phrasesEl.value
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await window.phrasesApi.save({ freq: freqEl.value, phrases });
+      window.close();
+    });
+    document.getElementById('cancelBtn').addEventListener('click', () => window.close());
+  </script>
+</body>
+</html>

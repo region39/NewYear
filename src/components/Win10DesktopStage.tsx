@@ -16,6 +16,44 @@ import { GARLAND_PALETTES, THEMES } from '../themes';
 import { festiveAudio } from '../audio/festiveAudio';
 import { TrayFlyout } from './TrayFlyout';
 
+declare global {
+  interface Window {
+    electronOverlay?: {
+      setIgnoreMouse: (ignore: boolean) => void;
+      onCommand: (cb: (cmd: { type: string; value?: unknown }) => void) => void;
+      onActiveWindow?: (
+        cb: (rect: { x: number; y: number; width: number; height: number } | null) => void
+      ) => void;
+      onPhrasesConfig?: (
+        cb: (cfg: { phrases?: string[]; freq?: 'often' | 'normal' | 'rare' | 'off' }) => void
+      ) => void;
+      sendState: (state: AppSettings) => void;
+    };
+  }
+}
+
+const SNOWMAN_PHRASES = [
+  'Опять снег, опять убирать',
+  'Что баба-Лена, что я вам завхоз...',
+  'Какая техника?...ручной труд облагораживает!',
+  'Скоро лето!',
+  'Уволюсь нафиг...',
+  'Саша, а ты говорил что это мочевой пузырь',
+];
+
+function loadSavedTreeRatio(): number {
+  try {
+    const raw = localStorage.getItem('newyear_tree_x_ratio');
+    if (raw) {
+      const val = parseFloat(raw);
+      if (Number.isFinite(val) && val >= 0.05 && val <= 0.95) return val;
+    }
+  } catch {
+    // ignore
+  }
+  return 0.74;
+}
+
 interface Win10DesktopStageProps {
   settings: AppSettings;
   onUpdate: (patch: Partial<AppSettings>) => void;
@@ -26,6 +64,7 @@ interface Win10DesktopStageProps {
   onStatsUpdate: (stats: SimulationStats) => void;
   trayOpen: boolean;
   setTrayOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  overlayMode?: boolean;
 }
 
 interface SnowflakeParticle {
@@ -230,9 +269,49 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
   onStatsUpdate,
   trayOpen,
   setTrayOpen,
+  overlayMode = false,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const treeRatioRef = useRef<number>(loadSavedTreeRatio());
+  const treeDragRef = useRef<{ active: boolean; offsetX: number }>({ active: false, offsetX: 0 });
+  const lastIgnoreMouseRef = useRef<boolean>(true);
+  const snowmanPhraseCooldownRef = useRef<number>(5);
+  const snowmanPhrasesRef = useRef<string[]>(SNOWMAN_PHRASES);
+  const snowmanPhraseFreqRef = useRef<'often' | 'normal' | 'rare' | 'off'>('normal');
+  const snowmanWanderRef = useRef<
+    Record<string, { targetX: number; pauseTimer: number; speed: number; init: boolean }>
+  >({});
+  const activeWinRectRef = useRef<{ x: number; y: number; width: number; height: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (!overlayMode || !window.electronOverlay?.onActiveWindow) return;
+    window.electronOverlay.onActiveWindow((rect) => {
+      activeWinRectRef.current = rect;
+    });
+  }, [overlayMode]);
+
+  useEffect(() => {
+    if (!overlayMode || !window.electronOverlay?.onPhrasesConfig) return;
+    window.electronOverlay.onPhrasesConfig((cfg) => {
+      if (Array.isArray(cfg.phrases) && cfg.phrases.length > 0) {
+        snowmanPhrasesRef.current = cfg.phrases;
+      }
+      if (cfg.freq) {
+        snowmanPhraseFreqRef.current = cfg.freq;
+        if (cfg.freq === 'off') {
+          simRef.current.snowmen.forEach((sm) => {
+            sm.bubbleText = '';
+            sm.bubbleTimer = 0;
+          });
+        } else {
+          snowmanPhraseCooldownRef.current = Math.min(snowmanPhraseCooldownRef.current, 1.5);
+        }
+      }
+    });
+  }, [overlayMode]);
   const iconRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -338,7 +417,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     fable: {
       phase: 'IDLE',
       timer: 0,
-      cooldown: 4.5,
+      cooldown: 12,
       treeX: 700,
       crowX: 1020,
       crowY: 130,
@@ -505,7 +584,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
   const syncSnowSurfaces = (w: number, h: number) => {
     const s = simRef.current;
     const st = settingsRef.current;
-    const taskbarTop = h - 40;
+    const taskbarTop = overlayMode ? h : h - 40;
 
     const ensureSurface = (
       id: string,
@@ -538,10 +617,32 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       return created;
     };
 
-    // Allow taskbar snowpack to grow all the way up to cover the entire desktop
+    // Allow taskbar snowpack to grow all the way up flush with the real taskbar top
     ensureSurface('taskbar', 0, taskbarTop, w, taskbarTop + 12, 6, 0.7);
 
-    if (st.showDesktopWindow) {
+    if (overlayMode) {
+      s.surfaces.delete('window');
+      // Uneven snow caps & icicles along real desktop icon column (left side)
+      const iconCount = 6;
+      for (let idx = 0; idx < iconCount; idx++) {
+        ensureSurface(
+          `overlay-icon-${idx}`,
+          14,
+          26 + idx * 96,
+          68,
+          26,
+          4,
+          1.1 + idx * 1.7
+        );
+      }
+      // Track active foreground window top edge so snow piles on its header while interior stays clear
+      const aw = activeWinRectRef.current;
+      if (aw && aw.width > 120 && aw.y > 10 && aw.y < h - 40) {
+        ensureSurface('active-win-top', aw.x + 6, aw.y, Math.max(80, aw.width - 12), 28, 8, 3.3);
+      } else {
+        s.surfaces.delete('active-win-top');
+      }
+    } else if (st.showDesktopWindow) {
       ensureSurface(
         'window',
         windowPosRef.current.x + 2,
@@ -556,7 +657,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     }
 
     const stageRect = stageRef.current?.getBoundingClientRect();
-    if (stageRect) {
+    if (stageRect && !overlayMode) {
       DESKTOP_ICONS.forEach((icon, idx) => {
         const el = iconRefs.current[idx];
         if (!el) return;
@@ -891,6 +992,51 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       }
     };
 
+    const drawIcicles = (surf: SnowSurface) => {
+      const bins = surf.bins;
+      if (bins.length < 3) return;
+      let sum = 0;
+      for (let i = 0; i < bins.length; i++) sum += bins[i];
+      const avg = sum / bins.length;
+      if (avg < 2.2) return;
+
+      const growth = Math.min(1, (avg - 2.2) / 14);
+      const step = Math.max(2, Math.round(11 / surf.binSize));
+      ctx.save();
+      for (let i = 1; i < bins.length - 1; i += step) {
+        const localSnow = bins[i];
+        if (localSnow < 2.0) continue;
+        // Deterministic pseudo-random length variation per position
+        const hash = Math.abs(Math.sin(i * 12.9898 + surf.y * 0.0713));
+        if (hash < 0.28) continue;
+        const len = (5 + hash * 18) * growth;
+        const ix = surf.x + (i + 0.5) * surf.binSize;
+        const iy = surf.y + 1;
+        const halfW = 1.6 + hash * 1.9;
+
+        const ig = ctx.createLinearGradient(ix, iy, ix, iy + len);
+        ig.addColorStop(0, 'rgba(240, 250, 255, 0.92)');
+        ig.addColorStop(0.55, 'rgba(186, 224, 253, 0.72)');
+        ig.addColorStop(1, 'rgba(255, 255, 255, 0.15)');
+        ctx.fillStyle = ig;
+        ctx.beginPath();
+        ctx.moveTo(ix - halfW, iy);
+        ctx.lineTo(ix + halfW, iy);
+        ctx.lineTo(ix + 0.35, iy + len);
+        ctx.closePath();
+        ctx.fill();
+
+        // Tiny bright specular highlight along one side of the icicle
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(ix - halfW * 0.45, iy + 1);
+        ctx.lineTo(ix - 0.1, iy + len * 0.78);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
     const drawSnowSurfaceDrift = (surf: SnowSurface, snowColor: string) => {
       const bins = surf.bins;
       if (bins.length < 2) return;
@@ -901,71 +1047,78 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       }
       if (maxVal < 0.35) return;
 
+      const isRoundedCap = surf.id !== 'taskbar';
+      const capHeight = (idx: number) => {
+        if (!isRoundedCap) return bins[idx];
+        const t = idx / Math.max(1, bins.length - 1);
+        // Smooth dome taper so snow rolls naturally off both edges instead of flat vertical walls
+        const taper = Math.pow(Math.sin(t * Math.PI), 0.72);
+        return bins[idx] * taper;
+      };
+
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(surf.x, surf.y + 2);
+      ctx.moveTo(surf.x, surf.y + 1);
 
-      const firstY = surf.y - bins[0];
+      const firstY = surf.y - capHeight(0);
       ctx.lineTo(surf.x, firstY);
 
       for (let i = 0; i < bins.length - 1; i++) {
         const x0 = surf.x + (i + 0.5) * surf.binSize;
-        const y0 = surf.y - bins[i];
+        const y0 = surf.y - capHeight(i);
         const x1 = surf.x + (i + 1.5) * surf.binSize;
-        const y1 = surf.y - bins[i + 1];
+        const y1 = surf.y - capHeight(i + 1);
         const mx = (x0 + x1) * 0.5;
         const my = (y0 + y1) * 0.5;
         ctx.quadraticCurveTo(x0, y0, mx, my);
       }
 
       const lastX = surf.x + surf.width;
-      const lastY = surf.y - bins[bins.length - 1];
+      const lastY = surf.y - capHeight(bins.length - 1);
       ctx.lineTo(lastX, lastY);
-      ctx.lineTo(lastX, surf.y + 2);
+      ctx.lineTo(lastX, surf.y + 1);
       ctx.closePath();
 
+      // Natural silky multi-stop vertical gradient — zero harsh contour lines
       const grad = ctx.createLinearGradient(0, surf.y - maxVal, 0, surf.y + 2);
-      grad.addColorStop(0, '#ffffff');
-      grad.addColorStop(0.24, snowColor);
-      grad.addColorStop(0.72, '#dbeafe');
-      grad.addColorStop(1, 'rgba(148, 184, 218, 0.96)');
+      grad.addColorStop(0, 'rgba(255, 255, 255, 0.98)');
+      grad.addColorStop(0.18, snowColor);
+      grad.addColorStop(0.5, 'rgba(222, 238, 253, 0.96)');
+      grad.addColorStop(0.82, 'rgba(186, 212, 238, 0.95)');
+      grad.addColorStop(1, 'rgba(148, 179, 212, 0.94)');
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Subtle layered drift contour ridges inside deep snowbanks
-      if (maxVal > 42) {
-        ctx.save();
-        ctx.clip();
-        ctx.strokeStyle = 'rgba(147, 197, 253, 0.28)';
-        ctx.lineWidth = 3;
-        for (let offset = 28; offset < maxVal - 10; offset += 42) {
-          ctx.beginPath();
-          for (let i = 0; i < bins.length; i += 3) {
-            const rx = surf.x + (i + 0.5) * surf.binSize;
-            const ry = surf.y - Math.max(0, bins[i] - offset) + Math.sin(i * 0.28 + offset) * 3;
-            if (i === 0) ctx.moveTo(rx, ry);
-            else ctx.lineTo(rx, ry);
-          }
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
+      // Soft translucent top-crest glow for powdery volume
+      ctx.save();
+      ctx.clip();
+      const topGlow = ctx.createLinearGradient(0, surf.y - maxVal, 0, surf.y - Math.max(0, maxVal - 36));
+      topGlow.addColorStop(0, 'rgba(255, 255, 255, 0.45)');
+      topGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = topGlow;
+      ctx.fillRect(surf.x, surf.y - maxVal - 4, surf.width, 40);
+      ctx.restore();
 
-      // Crisp frost-highlighted top crest
+      // Gentle powdery top edge highlight
       ctx.beginPath();
       ctx.moveTo(surf.x, firstY);
       for (let i = 0; i < bins.length - 1; i++) {
         const x0 = surf.x + (i + 0.5) * surf.binSize;
-        const y0 = surf.y - bins[i];
+        const y0 = surf.y - capHeight(i);
         const x1 = surf.x + (i + 1.5) * surf.binSize;
-        const y1 = surf.y - bins[i + 1];
+        const y1 = surf.y - capHeight(i + 1);
         ctx.quadraticCurveTo(x0, y0, (x0 + x1) * 0.5, (y0 + y1) * 0.5);
       }
       ctx.lineTo(lastX, lastY);
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+      ctx.lineWidth = 1.2;
       ctx.stroke();
       ctx.restore();
+
+      // Draw growing translucent icicles on icons and window headers
+      if (surf.id !== 'taskbar') {
+        drawIcicles(surf);
+      }
     };
 
     const drawNaturalSnowflake = (f: SnowflakeParticle) => {
@@ -1000,19 +1153,66 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       if (!text || timer <= 0) return;
       ctx.save();
       ctx.globalAlpha = Math.min(1, timer * 2.2);
-      ctx.font = '600 11px Manrope, sans-serif';
-      const tw = ctx.measureText(text).width;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      ctx.font = '600 12px Manrope, sans-serif';
+      const padX = 10;
+      const padY = 7;
+      const lineHeight = 15;
+      // Max width ≈ 4 snowman widths (~40px * 4 = 160px)
+      const maxBoxW = Math.min(160, simRef.current.width - 24);
+      const maxTextW = maxBoxW - padX * 2;
+
+      // Word-wrap into up to 3 lines
+      const words = text.split(/\s+/);
+      const lines: string[] = [];
+      let current = '';
+      for (const word of words) {
+        const candidate = current ? `${current} ${word}` : word;
+        if (ctx.measureText(candidate).width <= maxTextW || !current) {
+          current = candidate;
+        } else {
+          lines.push(current);
+          current = word;
+        }
+      }
+      if (current) lines.push(current);
+
+      let widestLine = 0;
+      for (const ln of lines) {
+        const w = ctx.measureText(ln).width;
+        if (w > widestLine) widestLine = w;
+      }
+
+      const boxW = Math.min(maxBoxW, Math.max(60, widestLine + padX * 2));
+      const boxH = lines.length * lineHeight + padY * 2;
+      const rawLeft = x - boxW * 0.5;
+      const left = Math.max(12, Math.min(simRef.current.width - boxW - 12, rawLeft));
+      const top = Math.max(10, y - boxH + 10);
+
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
       ctx.beginPath();
-      ctx.roundRect(x - tw * 0.5 - 7, y - 10, tw + 14, 18, 4);
+      ctx.roundRect(left, top, boxW, boxH, 7);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.6)';
+      ctx.lineWidth = 1.1;
       ctx.stroke();
+
+      // Tail pointing cleanly toward speaker
+      const tailX = Math.max(left + 12, Math.min(left + boxW - 12, x));
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.90)';
+      ctx.beginPath();
+      ctx.moveTo(tailX - 5, top + boxH - 1);
+      ctx.lineTo(tailX + 5, top + boxH - 1);
+      ctx.lineTo(tailX, top + boxH + 6);
+      ctx.closePath();
+      ctx.fill();
+
       ctx.fillStyle = '#fde68a';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(text, x, y - 0.5);
+      lines.forEach((ln, idx) => {
+        const ly = top + padY + lineHeight * (idx + 0.5);
+        ctx.fillText(ln, left + boxW * 0.5, ly, maxTextW);
+      });
       ctx.restore();
     };
 
@@ -2512,10 +2712,39 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       treeX: number,
       taskbarTop: number,
       snowColor: string,
-      time: number
+      time: number,
+      branchSnow = 0
     ) => {
       const sprite = getRealisticSpruceSprite(snowColor);
       ctx.drawImage(sprite, Math.round(treeX - 94), Math.round(taskbarTop - 198));
+      // Accumulating soft snow pillows on the spruce branches as snow falls
+      if (branchSnow > 0.04) {
+        const sLvl = Math.min(1, branchSnow);
+        const tiers = [
+          { y: -42, span: 54 },
+          { y: -66, span: 45 },
+          { y: -90, span: 37 },
+          { y: -114, span: 29 },
+          { y: -138, span: 21 },
+          { y: -158, span: 13 },
+        ];
+        ctx.save();
+        ctx.translate(treeX, taskbarTop);
+        ctx.fillStyle = snowColor;
+        tiers.forEach((t, idx) => {
+          const wLeft = t.span * (0.45 + 0.5 * sLvl);
+          const hCap = (2.2 + 5.2 * sLvl) * (1 - idx * 0.06);
+          // Left bough snow pillow
+          ctx.beginPath();
+          ctx.ellipse(-wLeft * 0.52, t.y + 4, wLeft * 0.56, hCap, -0.18, 0, Math.PI * 2);
+          ctx.fill();
+          // Right bough snow pillow
+          ctx.beginPath();
+          ctx.ellipse(wLeft * 0.52, t.y + 4, wLeft * 0.56, hCap, 0.18, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        ctx.restore();
+      }
       drawRedStarTopper(treeX, taskbarTop - 183, time);
     };
 
@@ -2916,8 +3145,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       }
 
       const currentTheme = THEMES[st.themeId];
-      const taskbarTop = h - 40;
-      const groundY = taskbarTop - 13;
+      const taskbarTop = overlayMode ? h : h - 40;
+      const groundY = overlayMode ? h - 2 : taskbarTop - 13;
       const s = simRef.current;
       const motionMult = prefersReducedMotion ? 0.3 : 1;
 
@@ -2978,7 +3207,9 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
       // 2. Render Snowmen & Spruce Tree before main desktop snowpack so idle snowmen/tree can be dusted
       const fable = s.fable;
-      fable.treeX = Math.max(245, Math.min(w - 165, w * 0.74));
+      const treeMinX = overlayMode ? 95 : 245;
+      const treeMaxX = Math.max(treeMinX, w - 95);
+      fable.treeX = Math.max(treeMinX, Math.min(treeMaxX, w * treeRatioRef.current));
       const tbSurf = s.surfaces.get('taskbar');
       let avgTaskbarSnow = 0;
       let maxDriftHeight = 0;
@@ -2999,11 +3230,10 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
       const showSpruce =
         st.crittersEnabled &&
         (st.activeCritters.fox || st.activeCritters.wolf || st.activeCritters.bunny);
-      if (showSpruce) {
-        drawFairyTree(fable.treeX, taskbarTop, currentTheme.snowColor, frameAcc);
-      }
+      const branchSnowFactor = Math.min(1, avgTaskbarSnow / Math.max(24, taskbarTop * 0.22));
 
       const midScreenHeight = taskbarTop * 0.48;
+      const stopSnowHeight = taskbarTop * 0.10;
       const visibleSnowmen = st.snowmenEnabled
         ? st.monitorLayout === 'single'
           ? [s.snowmen[1]]
@@ -3011,37 +3241,72 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         : [];
 
       if (st.snowmenEnabled) {
+        const phraseFreq = snowmanPhraseFreqRef.current;
+        const phraseList =
+          snowmanPhrasesRef.current.length > 0 ? snowmanPhrasesRef.current : SNOWMAN_PHRASES;
+        const nextCooldown = () =>
+          phraseFreq === 'often'
+            ? 5 + Math.random() * 4
+            : phraseFreq === 'rare'
+            ? 25 + Math.random() * 15
+            : 12 + Math.random() * 8;
+
+        snowmanPhraseCooldownRef.current -= dt;
         visibleSnowmen.forEach((sm) => {
-          const homeX = sm.side === 'left' ? 46 : w - 46;
+          const homeX = sm.side === 'left' ? 68 : w - 72;
           if (sm.bubbleTimer > 0) {
             sm.bubbleTimer = Math.max(0, sm.bubbleTimer - dt);
           }
 
-          // Start shoveling automatically when drifts reach mid-screen!
-          if (st.snowCapsOnIcons && !sm.shoveling && maxDriftHeight >= midScreenHeight) {
+          // Random snowman phrase during idle or work (respects configured frequency)
+          if (phraseFreq !== 'off' && snowmanPhraseCooldownRef.current <= 0 && sm.bubbleTimer <= 0) {
+            snowmanPhraseCooldownRef.current = nextCooldown();
+            sm.bubbleText = phraseList[Math.floor(Math.random() * phraseList.length)];
+            sm.bubbleTimer = 4.8;
+          }
+
+          // Measure snow right at the tree (red star sits at taskbarTop - 183)
+          let treeCenterSnow = 0;
+          let treeZoneMaxSnow = 0;
+          if (tbSurf && tbSurf.bins.length > 0) {
+            for (let i = 0; i < tbSurf.bins.length; i++) {
+              const bx = tbSurf.x + (i + 0.5) * tbSurf.binSize;
+              const dTree = Math.abs(bx - fable.treeX);
+              const bh = tbSurf.bins[i];
+              if (dTree <= 60 && bh > treeCenterSnow) treeCenterSnow = bh;
+              if (dTree <= 210 && bh > treeZoneMaxSnow) treeZoneMaxSnow = bh;
+            }
+          }
+
+          // Start shoveling when snow reaches the star on the Christmas tree (183px above taskbar)
+          if (st.snowCapsOnIcons && !sm.shoveling && treeCenterSnow >= 178) {
             sm.shoveling = true;
             sm.returningHome = false;
             sm.throwing = false;
             sm.windup = 0;
-            sm.bubbleText = 'Ух, намело! Чищу!';
-            sm.bubbleTimer = 2.4;
+            if (phraseFreq !== 'off') {
+              sm.bubbleText = phraseList[Math.floor(Math.random() * phraseList.length)];
+              sm.bubbleTimer = 4.8;
+            }
           }
 
           if (sm.shoveling) {
-            if (!st.snowCapsOnIcons || (maxDriftHeight < 22 && avgTaskbarSnow < 14)) {
+            if (!st.snowCapsOnIcons || treeZoneMaxSnow < stopSnowHeight) {
               sm.shoveling = false;
-              sm.returningHome = true;
-              sm.bubbleText = 'Готово!';
-              sm.bubbleTimer = 1.6;
+              sm.returningHome = false;
+              sm.bubbleText = 'И так сойдёт!';
+              sm.bubbleTimer = 4.2;
             } else if (tbSurf) {
-              // Pick the tallest snowdrift nearest to this snowman's zone (or global peak)
-              let targetX = peakX;
+              // Pick the tallest snowdrift around the tree first
+              let targetX = fable.treeX;
               let bestScore = -1;
               for (let i = 0; i < tbSurf.bins.length; i += 2) {
                 const bh = tbSurf.bins[i];
                 if (bh < 20) continue;
                 const bx = tbSurf.x + (i + 0.5) * tbSurf.binSize;
-                const distPenalty = Math.abs(bx - sm.x) * 0.08;
+                const dTree = Math.abs(bx - fable.treeX);
+                if (dTree > 220) continue;
+                const distPenalty = Math.abs(bx - sm.x) * 0.08 + dTree * 0.12;
                 const score = bh - distPenalty;
                 if (score > bestScore) {
                   bestScore = score;
@@ -3108,14 +3373,60 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             if (Math.abs(dx) <= 4) {
               sm.x = homeX;
               sm.returningHome = false;
-              sm.shovelDir = sm.side === 'left' ? 1 : -1;
+              sm.shovelDir = Math.sign(fable.treeX - sm.x) || 1;
             } else {
               sm.shovelDir = Math.sign(dx);
               sm.x += Math.sign(dx) * 115 * dt;
             }
-          } else {
-            sm.x = homeX;
-            sm.shovelDir = sm.side === 'left' ? 1 : -1;
+          } else if (!sm.throwing) {
+            // Human-like uneven random stroll around the Christmas tree
+            let stW = snowmanWanderRef.current[sm.side];
+            if (!stW) {
+              stW = { targetX: sm.x, pauseTimer: 0.4 + Math.random() * 1.4, speed: 34, init: false };
+              snowmanWanderRef.current[sm.side] = stW;
+            }
+            const clampX = (val: number) => Math.max(72, Math.min(w - 72, val));
+            const pickNewTarget = () => {
+              const sideChoice = Math.random() < 0.5 ? -1 : 1;
+              // Uneven random distance from the tree (sometimes close, sometimes farther away)
+              const dist =
+                Math.random() < 0.35
+                  ? 48 + Math.random() * 38
+                  : 86 + Math.random() * 115;
+              stW.targetX = clampX(fable.treeX + sideChoice * dist);
+              stW.speed = 26 + Math.random() * 28;
+            };
+
+            if (!stW.init) {
+              pickNewTarget();
+              stW.init = true;
+            }
+            // Gently follow if the user dragged the tree far away
+            if (Math.abs(stW.targetX - fable.treeX) > 260) {
+              pickNewTarget();
+              stW.pauseTimer = 0;
+            }
+
+            if (stW.pauseTimer > 0) {
+              stW.pauseTimer -= dt;
+              if (stW.pauseTimer <= 0) {
+                pickNewTarget();
+              }
+            } else {
+              const dx = stW.targetX - sm.x;
+              if (Math.abs(dx) <= 4) {
+                stW.pauseTimer = 1.4 + Math.random() * 3.6;
+                // Occasionally glance back toward the tree while pausing
+                if (Math.random() < 0.72) {
+                  sm.shovelDir = Math.sign(fable.treeX - sm.x) || 1;
+                }
+              } else {
+                sm.shovelDir = Math.sign(dx);
+                sm.x = clampX(sm.x + sm.shovelDir * stW.speed * dt);
+                // Slightly livelier walk bob while strolling
+                sm.bobPhase += dt * (stW.speed / 28);
+              }
+            }
           }
         });
 
@@ -3146,41 +3457,31 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
               launchSnowballFrom(sm, w, h);
             }
           }
-          // Idle snowmen stand behind rising drifts; active shoveling snowmen render right after snowpack so they're clearly seen digging!
-          if (!sm.shoveling && !sm.returningHome) {
-            drawSnowman(
-              sm,
-              sm.x,
-              groundY,
-              currentTheme.scarfPrimary,
-              currentTheme.scarfSecondary
-            );
-          }
         });
       }
 
-      // Draw massive wind-sculpted desktop snowdrifts over icons, window, tree & idle snowmen
+      // Draw massive smooth-gradient snowdrifts flush on the taskbar top edge
       if (st.snowCapsOnIcons && tbSurf) {
         drawSnowSurfaceDrift(tbSurf, currentTheme.snowColor);
       }
 
-      // Render active snow-clearing snowmen with shovel in foreground over carved snow wall
-      if (st.snowmenEnabled) {
-        visibleSnowmen.forEach((sm) => {
-          if (sm.shoveling || sm.returningHome) {
-            drawSnowman(
-              sm,
-              sm.x,
-              groundY,
-              currentTheme.scarfPrimary,
-              currentTheme.scarfSecondary
-            );
-          }
-          if (sm.bubbleTimer > 0 && sm.bubbleText) {
-            drawSpeechBubble(sm.x, groundY - 82, sm.bubbleText, sm.bubbleTimer);
-          }
-        });
+      // Keep active foreground text window clear of deep snow (only its top edge holds snow + icicles)
+      if (overlayMode && activeWinRectRef.current) {
+        const aw = activeWinRectRef.current;
+        if (aw.width > 120 && aw.height > 80) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.fillStyle = 'rgba(0,0,0,1)';
+          ctx.fillRect(aw.x, aw.y, aw.width, aw.height);
+          ctx.restore();
+        }
+        const awSurf = s.surfaces.get('active-win-top');
+        if (st.snowCapsOnIcons && awSurf) {
+          drawSnowSurfaceDrift(awSurf, currentTheme.snowColor);
+        }
       }
+
+      // Spruce tree & snowmen are rendered after critters so only snowmen stand in front of the tree
 
       // 3. Update & Draw Natural Turbulent Snowflakes (settle onto live rising snow crests!)
       syncFlakeCount(st.snowDensity, w, h);
@@ -3409,7 +3710,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             }
           } else if (fable.phase === 'FOX_SITTING') {
             fable.timer += dt;
-            if (Math.abs(s.fox.x - sitX) < 12 && fable.timer >= 1.55) {
+            if (Math.abs(s.fox.x - sitX) < 12 && fable.timer >= 0.65) {
               fable.phase = 'CROW_CAWING';
               fable.timer = 0;
               fable.cawPlayed = false;
@@ -3457,7 +3758,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             }
           } else if (fable.phase === 'FOX_EATING') {
             fable.timer += dt;
-            if (fable.timer >= 1.65) {
+            if (fable.timer >= 0.95) {
               fable.phase = 'CROW_DEPARTING';
               fable.timer = 0;
               fable.crowFacing = 1;
@@ -3471,7 +3772,8 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             if (fable.crowX > w + 48 || fable.crowY < -40) {
               fable.phase = 'IDLE';
               fable.timer = 0;
-              fable.cooldown = 11 + Math.random() * 5;
+              // Keep animals roaming freely across the snow; crow visits periodically
+              fable.cooldown = 28 + Math.random() * 17;
             }
           }
 
@@ -3543,7 +3845,7 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             } else {
               if (fox.x < 95) fox.facing = 1;
               if (fox.x > w - 115) fox.facing = -1;
-              fox.vx = fox.facing * 58;
+              fox.vx = fox.facing * 88;
             }
           }
 
@@ -3570,21 +3872,6 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
             fable.foxSitting,
             fable.foxLookingUp
           );
-
-          // Draw Crow & falling cheese wedge + speech cue
-          drawCrow(fable);
-          if (fable.phase === 'CHEESE_FALLING') {
-            drawCheese(fable.cheeseX, fable.cheeseY, fable.cheeseRot, 1.05);
-          }
-          if (fable.bubbleTimer > 0 && fable.bubbleText) {
-            const bx =
-              fable.bubbleTarget === 'crow'
-                ? fable.crowX - 24
-                : fox.x + fox.facing * 18;
-            const by =
-              fable.bubbleTarget === 'crow' ? fable.crowY - 22 : fox.y - 28;
-            drawSpeechBubble(bx, by, fable.bubbleText, fable.bubbleTimer);
-          }
         }
 
         // Rotating autonomous animations for Wolf & Bunny outside the lower cursor zone!
@@ -4383,7 +4670,45 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
         }
       }
 
-      // 6. Flying 3D Snowballs -> Frost Splats (snowmen drawn earlier before main desktop snowpack)
+      // Draw spruce tree AFTER ground animals so animals walk BEHIND it
+      if (showSpruce) {
+        drawFairyTree(fable.treeX, taskbarTop, currentTheme.snowColor, frameAcc, branchSnowFactor);
+      }
+
+      // Draw Crow perched ON the tree branch, falling cheese wedge, and fable speech cue
+      if (st.crittersEnabled && st.activeCritters.fox) {
+        drawCrow(fable);
+        if (fable.phase === 'CHEESE_FALLING') {
+          drawCheese(fable.cheeseX, fable.cheeseY, fable.cheeseRot, 1.05);
+        }
+        if (fable.bubbleTimer > 0 && fable.bubbleText) {
+          const bx =
+            fable.bubbleTarget === 'crow'
+              ? fable.crowX - 24
+              : s.fox.x + s.fox.facing * 18;
+          const by =
+            fable.bubbleTarget === 'crow' ? fable.crowY - 22 : s.fox.y - 28;
+          drawSpeechBubble(bx, by, fable.bubbleText, fable.bubbleTimer);
+        }
+      }
+
+      // Render ALL snowmen AFTER the tree so ONLY the snowman is in front of the spruce tree
+      if (st.snowmenEnabled) {
+        visibleSnowmen.forEach((sm) => {
+          drawSnowman(
+            sm,
+            sm.x,
+            groundY,
+            currentTheme.scarfPrimary,
+            currentTheme.scarfSecondary
+          );
+          if (sm.bubbleTimer > 0 && sm.bubbleText) {
+            drawSpeechBubble(sm.x, groundY - 82, sm.bubbleText, sm.bubbleTimer);
+          }
+        });
+      }
+
+      // 6. Flying 3D Snowballs -> Frost Splats
       if (st.snowballsEnabled) {
         for (let i = s.snowballs.length - 1; i >= 0; i--) {
           const sb = s.snowballs[i];
@@ -4497,6 +4822,36 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     };
   }, [onStatsUpdate, settings.monitorLayout, settings.showDesktopWindow]);
 
+  const isPointOnTree = (x: number, y: number, rectW: number, rectH: number) => {
+    const taskbarTop = overlayMode ? rectH : rectH - 40;
+    const tx = simRef.current.fable.treeX;
+    return Math.abs(x - tx) <= 72 && y >= taskbarTop - 208 && y <= taskbarTop && rectW > 0;
+  };
+
+  const setElectronIgnoreMouse = (ignore: boolean) => {
+    if (!overlayMode || !window.electronOverlay) return;
+    if (lastIgnoreMouseRef.current !== ignore) {
+      lastIgnoreMouseRef.current = ignore;
+      window.electronOverlay.setIgnoreMouse(ignore);
+    }
+  };
+
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = stageRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (isPointOnTree(x, y, rect.width, rect.height)) {
+      e.preventDefault();
+      e.stopPropagation();
+      treeDragRef.current = {
+        active: true,
+        offsetX: x - simRef.current.fable.treeX,
+      };
+      setElectronIgnoreMouse(false);
+    }
+  };
+
   const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -4515,6 +4870,30 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
     c.inside = true;
     c.idleTime = 0;
 
+    if (treeDragRef.current.active) {
+      const minX = overlayMode ? 95 : 245;
+      const maxX = Math.max(minX, rect.width - 95);
+      const nextX = Math.max(minX, Math.min(maxX, x - treeDragRef.current.offsetX));
+      simRef.current.fable.treeX = nextX;
+      const ratio = Math.max(0.05, Math.min(0.95, nextX / Math.max(1, rect.width)));
+      treeRatioRef.current = ratio;
+      try {
+        localStorage.setItem('newyear_tree_x_ratio', String(ratio));
+      } catch {
+        // ignore
+      }
+      setElectronIgnoreMouse(false);
+      return;
+    }
+
+    if (overlayMode) {
+      const overTree = isPointOnTree(x, y, rect.width, rect.height);
+      setElectronIgnoreMouse(!overTree);
+      if (stageRef.current) {
+        stageRef.current.style.cursor = overTree ? 'grab' : 'default';
+      }
+    }
+
     if (dragRef.current.active) {
       setWindowPos({
         x: Math.max(110, Math.min(rect.width - 340, x - dragRef.current.offsetX)),
@@ -4525,6 +4904,10 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
   const handleStageMouseUp = () => {
     dragRef.current.active = false;
+    if (treeDragRef.current.active) {
+      treeDragRef.current.active = false;
+      setElectronIgnoreMouse(true);
+    }
   };
 
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -4628,14 +5011,39 @@ export const Win10DesktopStage: React.FC<Win10DesktopStageProps> = ({
 
   const activeBackdrop = settings.customWallpaperUrl ?? theme.wallpaperUrl;
 
+  if (overlayMode) {
+    return (
+      <div
+        ref={stageRef}
+        onMouseDown={handleStageMouseDown}
+        onMouseMove={handleStageMouseMove}
+        onMouseLeave={() => {
+          simRef.current.cursor.inside = false;
+          treeDragRef.current.active = false;
+          setElectronIgnoreMouse(true);
+        }}
+        onMouseUp={handleStageMouseUp}
+        onClick={handleStageClick}
+        className="fixed inset-0 h-screen w-screen overflow-hidden bg-transparent select-none"
+      >
+        <canvas
+          ref={canvasRef}
+          className="pointer-events-none fixed inset-0 h-screen w-screen"
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="relative w-full">
       <div
         ref={stageRef}
+        onMouseDown={handleStageMouseDown}
         onMouseMove={handleStageMouseMove}
         onMouseLeave={() => {
           simRef.current.cursor.inside = false;
           dragRef.current.active = false;
+          treeDragRef.current.active = false;
         }}
         onMouseUp={handleStageMouseUp}
         onClick={handleStageClick}
