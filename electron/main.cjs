@@ -3,6 +3,9 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
+// Ensure smooth launch on Windows without requiring CLI flags
+app.commandLine.appendSwitch('no-sandbox');
+
 let win = null;
 let tray = null;
 let fgWatcher = null;

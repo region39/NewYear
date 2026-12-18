@@ -2,14 +2,37 @@
   "name": "novogodnyaya-skazka-win10-studio",
   "private": true,
   "version": "1.0.0",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "overlay": "electron --no-sandbox electron/main.cjs",
     "build": "vite build",
+    "dist:exe": "npm run build && electron-builder --win portable",
     "preview": "vite preview --port=3000 --host=0.0.0.0",
     "clean": "node -e \"import('fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\"",
     "lint": "tsc --noEmit"
+  },
+  "build": {
+    "appId": "ru.region39.newyear",
+    "productName": "Новогодняя сказка",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Novogodnyaya-Skazka-Portable.exe"
+    }
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
@@ -25,6 +48,7 @@
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
     "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2"
   }

@@ -7,3 +7,4 @@ coverage/
 .env*
 !.env.example
 novogodnyaya-skazka/target/
+release/
